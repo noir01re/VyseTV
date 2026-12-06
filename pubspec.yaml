@@ -79,9 +79,6 @@ dependencies:
   flutter_displaymode: ^0.7.0
   flutter_foreground_task: ^11.0.3
   flutter_local_notifications: ^22.3.3
-  # our own torrent engine (TorrServer), kept in the repo rather than fetched from pub
-  torrserver_flutter:
-    path: packages/torrserver_flutter
   # our own Usenet engine, shipped with the app on every platform (packages/vyse_usenet)
   vyse_usenet:
     path: packages/vyse_usenet

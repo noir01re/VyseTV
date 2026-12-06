@@ -263,7 +263,7 @@ class Addon {
   );
 
   /// Every built-in addon, in the order a fresh install lists them (after your own).
-  static const builtIns = [tmdb, knaben, usenet];
+  static const builtIns = [tmdb, usenet];
 
   Addon copyWith({bool? enabled, List<String>? catalogsOff}) => Addon(
     manifestUrl: manifestUrl,

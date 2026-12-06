@@ -31,7 +31,7 @@ on:
         default: linux
         options: [all, linux, linux-x64, linux-arm64, macos, ios, android, windows, webos, tvos, tvos-torrent, tvos-start, tizen]
   push:
-    branches: [main]
+    branches: [main, no-torrents]
 
 env:
   FLUTTER_VERSION: 3.47.1
@@ -124,21 +124,18 @@ jobs:
       - name: Fetch libmpv (mpv-build)
         run: python3 scripts/fetch_linux_libmpv.py --dest libmpv-prefix
 
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       - run: flutter pub get
 
       - name: Build
@@ -170,23 +167,13 @@ jobs:
             echo "Every library resolves."
           fi
 
-      # Say so in the log if the torrent engine did not make it into the bundle
-      # (the app then fetches it the first time a torrent is played).
-      - name: Check the torrent engine
+      - name: Verify no torrent engine is bundled
         run: |
-          if [ -s build/linux/${{ matrix.arch }}/release/bundle/lib/torrserver ]; then
-            echo "Torrent engine bundled."
-          else
-            echo "::warning::The torrent engine is not in the bundle (see packages/torrserver_flutter/linux/CMakeLists.txt)."
+          if find build/linux/${{ matrix.arch }}/release/bundle -iname '*torrserver*' | grep -q .; then
+            echo "::error::Unexpected torrserver binary found in bundle!"
+            exit 1
           fi
-
-      # The engine is installed without its executable bit. In the tarball the app
-      # sets it on first use; an AppImage is read-only, so it is set here.
-      - name: Make the torrent engine executable
-        run: |
-          if [ -f build/linux/${{ matrix.arch }}/release/bundle/lib/torrserver ]; then
-            chmod 755 build/linux/${{ matrix.arch }}/release/bundle/lib/torrserver
-          fi
+          echo "Verified: no torrserver binary in bundle."
 
       # One file with everything in it (upstream's packaging): the bundle above,
       # libmpv, the torrent engine and every library that can travel.
@@ -271,21 +258,18 @@ jobs:
           chmod 755 "$D/vyse-usenet"
           codesign --force --sign - "$D/vyse-usenet"
           lipo -info "$D/vyse-usenet"
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       - run: flutter pub get
       # flutter build passes -skipPackageUpdates, so MPVKit has to be fetched first.
       - name: Resolve Swift packages (MPVKit)
@@ -353,21 +337,18 @@ jobs:
           unzip -q packages/vyse_usenet/binaries/vyse-usenet-ios-arm64.xcframework.zip -d packages/vyse_usenet/ios/
           plutil -p packages/vyse_usenet/ios/VyseUsenet-ios.xcframework/Info.plist | grep -E 'LibraryIdentifier|SupportedPlatform'
           nm -gU packages/vyse_usenet/ios/VyseUsenet-ios.xcframework/ios-arm64/libvyse_usenet.a 2>/dev/null | grep -E ' T _(TorrServer|VyseUsenet)Start$' | sort -u
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       - run: flutter pub get
       - name: Resolve Swift packages (MPVKit)
         run: |
@@ -404,21 +385,18 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       - run: flutter pub get
       - run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
@@ -446,21 +424,18 @@ jobs:
         run: |
           flutter precache --windows
           ./windows/tool/install-patched-engine.ps1
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       - run: flutter pub get
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v4
@@ -491,21 +466,18 @@ jobs:
             echo "::error::LG's webOS NDK is under the LG SDK License Agreement. Read it (github.com/lg-flutter-webos/ndk), and if you accept it set the repository variable LG_NDK_LICENSE to: accepted"
             exit 1
           fi
-      # The real server settings (the account server, the update addresses) are not in the
-      # repository: they come from the SERVER_CONFIG secret (lib/data/server_config.dart in
-      # base64). A build without them would have no accounts and could never be updated, so it
-      # stops instead.
       - name: Write the server settings
         shell: bash
         env:
           SERVER_CONFIG: ${{ secrets.SERVER_CONFIG }}
         run: |
           if [ -z "$SERVER_CONFIG" ]; then
-            echo "::error::No SERVER_CONFIG secret: this build would have no accounts and no updater."
-            exit 1
+            echo "No SERVER_CONFIG secret; using lib/data/server_config.example.dart (no accounts/updater)."
+            cp lib/data/server_config.example.dart lib/data/server_config.dart
+          else
+            printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
+            grep -q updateListAddresses lib/data/server_config.dart
           fi
-          printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
-          grep -q updateListAddresses lib/data/server_config.dart
       # (the party's voice on an LG TV is Go: packages/vyse_webos/voice)
       - uses: actions/setup-go@v5
         with:
