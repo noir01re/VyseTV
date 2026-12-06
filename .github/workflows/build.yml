@@ -150,6 +150,14 @@ jobs:
           LIBMPV_DIR=$(dirname "$(find libmpv-prefix -name 'libmpv.so' | head -1)")
           cp -a "$LIBMPV_DIR"/libmpv.so* "$B/lib/"
           cp -a libmpv-prefix/lib/libshaderc_shared.so* "$B/lib/" 2>/dev/null || true
+          QJS=$(find -L linux/flutter/ephemeral/.plugin_symlinks/flutter_js -name 'libquickjs_c_bridge_plugin.so' | head -1)
+          if [ -n "$QJS" ]; then
+            cp -a "$QJS" "$B/lib/"
+            echo "Bundled QuickJS bridge: $QJS"
+          else
+            echo "::error::libquickjs_c_bridge_plugin.so not found in flutter_js plugin"
+            exit 1
+          fi
           bash linux/packaging/bundle-libs.sh "$B"
           cp linux/packaging/vysetv.sh "$B/vysetv.sh"
           chmod +x "$B/vysetv.sh"
