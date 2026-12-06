@@ -117,7 +117,9 @@ abstract final class PluginIndex {
   @visibleForTesting
   static Directory? debugDir;
 
-  static String get _url => debugUrl ?? '$accountServer/plugins/index.json';
+  static const _fallbackUrl = 'https://raw.githubusercontent.com/noir01re/VyseTV/no-torrents/assets/plugin_index.json';
+
+  static String get _url => debugUrl ?? (accountServer.isNotEmpty ? '$accountServer/plugins/index.json' : _fallbackUrl);
 
   static PluginIndexData? _memory;
   static DateTime? _fetched;
