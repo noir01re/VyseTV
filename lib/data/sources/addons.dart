@@ -1308,9 +1308,15 @@ class Addons {
   /// What a plugin repository's plugins found for [t]. They look titles up by name (and TMDB and
   /// IMDb ids), so a title needs one; a show, a season and an episode. Null when not covered.
   static Future<({List<AddonStream> streams, int torrents})?> _pluginStreams(Addon a, AddonTarget t, void Function(List<AddonStream>)? onSome) async {
-    if (!t.typeOk(a.streamTypes)) return null;
+    if (!t.typeOk(a.streamTypes)) {
+      PluginLog.add(a.name, ['skipped: type ${t.type} not in ${a.streamTypes}']);
+      return null;
+    }
     final ask = await _pluginAsk(a.manifestUrl, t);
-    if (ask == null) return null;
+    if (ask == null) {
+      PluginLog.add(a.name, ['skipped: no query (type=${t.type}, title=${t.title}, tmdb=${t.tmdb}, s=${t.season}, e=${t.episode})']);
+      return null;
+    }
     List<AddonStream> streams(List<PluginHit> hits) => [
       for (final h in hits)
         if (_playsHere(h)) pluginStream(a, h),

@@ -955,6 +955,9 @@ abstract final class PluginRepos {
       for (final p in info.plugins)
         if ((!p.comic || only != null) && p.types.contains(tv ? 'tv' : 'movie') && (only == null || p.id == only) && p.id != except) p,
     ];
+    if (plugins.isEmpty) {
+      PluginLog.add(info.name, ['skipped: 0 matching plugins (total=${info.plugins.length}, tv=$tv)']);
+    }
     int fails(int i) => _failures['$url#${plugins[i].id}'] ?? 0;
     final order = [for (var i = 0; i < plugins.length; i++) i]..sort((a, b) => fails(a) != fails(b) ? fails(a) - fails(b) : a - b);
     final found = List<List<PluginHit>>.filled(plugins.length, const []);
@@ -964,7 +967,10 @@ abstract final class PluginRepos {
         final i = order[next++];
         final p = plugins[i];
         final code = await _script(url, p, fetch: borrow);
-        if (code == null) continue;
+        if (code == null) {
+          PluginLog.add(p.name, ['skipped: script not found on disk']);
+          continue;
+        }
         try {
           found[i] = [for (final (n, s) in (await runPlugin(code, query, name: p.name)).indexed) PluginHit(p, s, n)];
           _failures.remove('$url#${p.id}');
@@ -1257,20 +1263,24 @@ Future<List<FoundStream>> runPlugin(String code, Map<String, Object?> query, {St
   } else {
     // a script stuck in a loop would hold up whatever thread runs it until the engine stops it:
     // it runs in an isolate of its own, never the screen's
-    _loadQuickJsDeepBound();
-    final helpers = await _helpers();
-    final script = await _withRuntime(code);
-    // (decided here: the engine's isolate doesn't know it is on a TV)
-    final memory = _memoryHere;
-    // (and Encrypted DNS, which the engine's isolate can't read from the settings)
-    final dns = EncryptedDns.carry();
     try {
+      _loadQuickJsDeepBound();
+      final helpers = await _helpers();
+      final script = await _withRuntime(code);
+      // (decided here: the engine's isolate doesn't know it is on a TV)
+      final memory = _memoryHere;
+      // (and Encrypted DNS, which the engine's isolate can't read from the settings)
+      final dns = EncryptedDns.carry();
       res = await _Engines.run(() => Isolate.run(() {
         EncryptedDns.adopt(dns);
         return _execute(script, query, helpers, memoryLimit: memory);
       }), _runTimeout + const Duration(seconds: 5));
     } on TimeoutException {
       PluginLog.add(name, ['stopped: no answer in ${(_runTimeout + const Duration(seconds: 5)).inSeconds} s']);
+      rethrow;
+    } catch (e, st) {
+      PluginLog.add(name, ['ERROR: $e']);
+      stderr.writeln('[plugin $name] ERROR: $e\n$st');
       rethrow;
     }
   }
@@ -1339,23 +1349,25 @@ Future<Map<String, Object?>> executeScriptForTest(String code, Map<String, Objec
 /// what the script may hold.
 Future<Map<String, Object?>> _execute(String code, Map<String, Object?> query, String helpers, {String? entry, int memoryLimit = _memoryLimit}) async {
   final logs = <String>[];
-  final rt = _newRuntime(memoryLimit);
+  JavascriptRuntime? rt;
+  Timer? pump;
   final done = Completer<Map<String, dynamic>>();
   var closed = false;
-  // the engine runs a promise's next step only when asked: after every call into it, and often
-  final pump = Timer.periodic(const Duration(milliseconds: 15), (_) {
-    if (!closed) rt.executePendingJob();
-  });
   try {
-    rt.onMessage('plog', (a) {
+    final runtime = rt = _newRuntime(memoryLimit);
+    // the engine runs a promise's next step only when asked: after every call into it, and often
+    pump = Timer.periodic(const Duration(milliseconds: 15), (_) {
+      if (!closed) runtime.executePendingJob();
+    });
+    runtime.onMessage('plog', (a) {
       if (a is String && logs.length < 300) logs.add(a.length > 400 ? '${a.substring(0, 400)}…' : a);
       return null;
     });
-    rt.onMessage('done', (a) {
+    runtime.onMessage('done', (a) {
       if (!done.isCompleted) done.complete(a is Map ? Map<String, dynamic>.from(a) : {'ok': false, 'error': 'bad answer'});
       return null;
     });
-    rt.onMessage('http', (a) {
+    runtime.onMessage('http', (a) {
       final id = a is Map ? a['id'] : null;
       if (id is! int) return null;
       // (answered later, never inside the call from the script: the engine can't be re-entered)
@@ -1368,13 +1380,13 @@ Future<Map<String, Object?>> _execute(String code, Map<String, Object?> query, S
         }
         if (closed) return;
         // (the reply is an object literal: JSON is valid JavaScript)
-        rt.evaluate('__reply($id, ${jsonEncode(res)})');
-        rt.executePendingJob();
+        runtime.evaluate('__reply($id, ${jsonEncode(res)})');
+        runtime.executePendingJob();
       }());
       return null;
     });
     // crypto.subtle (the prelude's WebCrypto): done here, answered like http
-    rt.onMessage('subtle', (a) {
+    runtime.onMessage('subtle', (a) {
       final id = a is Map ? a['id'] : null;
       if (id is! int) return null;
       Map<String, Object?> res;
@@ -1386,27 +1398,27 @@ Future<Map<String, Object?>> _execute(String code, Map<String, Object?> query, S
       unawaited(
         Future(() {
           if (closed) return;
-          rt.evaluate('__reply($id, ${jsonEncode(res)})');
-          rt.executePendingJob();
+          runtime.evaluate('__reply($id, ${jsonEncode(res)})');
+          runtime.executePendingJob();
         }),
       );
       return null;
     });
-    final pre = rt.evaluate(_prelude);
+    final pre = runtime.evaluate(_prelude);
     if (pre.isError) throw StateError('engine: ${pre.stringResult}');
     if (helpers.isNotEmpty) {
-      final h = rt.evaluate(helpers, sourceUrl: 'helpers.js');
+      final h = runtime.evaluate(helpers, sourceUrl: 'helpers.js');
       if (h.isError) throw StateError('helpers: ${h.stringResult}');
     }
-    final loaded = rt.evaluate(code, sourceUrl: 'plugin.js');
+    final loaded = runtime.evaluate(code, sourceUrl: 'plugin.js');
     if (loaded.isError) throw StateError('script: ${loaded.stringResult}');
-    final started = rt.evaluate(
+    final started = runtime.evaluate(
       entry != null
           ? '__call(${jsonEncode(entry)}, ${jsonEncode(query)})'
           : 'typeof getStreams === "function" ? __run(${jsonEncode(query)}) : sendMessage("done", JSON.stringify({ok:false,error:"no getStreams function"}))',
     );
     if (started.isError) throw StateError('script: ${started.stringResult}');
-    rt.executePendingJob();
+    runtime.executePendingJob();
     final r = await done.future.timeout(_runTimeout);
     if (r['ok'] != true) throw StateError('${r['error']}');
     if (entry != null) return {'value': r['value'], 'log': logs};
@@ -1415,9 +1427,9 @@ Future<Map<String, Object?>> _execute(String code, Map<String, Object?> query, S
     return {if (entry == null) 'streams': const [], 'log': logs, 'error': e.toString().split('\n').first};
   } finally {
     closed = true;
-    pump.cancel();
+    pump?.cancel();
     try {
-      rt.dispose();
+      rt?.dispose();
     } catch (_) {}
   }
 }
