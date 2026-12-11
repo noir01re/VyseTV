@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../core/platform/tizen_tv.dart';
 import '../anime/anilist.dart';
+import '../anime/anime_tmdb.dart';
 import '../app_settings.dart';
 import 'badges.dart';
 import 'film_sources/common.dart' show getTmdbMetadata, fetchText, HttpError;
@@ -1234,7 +1235,20 @@ class Addons {
     if (m.isAddon && anime == null) return MetaAddons.target(m, season: season, episode: episode);
     if (anime != null) {
       final x = await AnimeExtras.of(anime.id);
-      return AddonTarget(type: anime.isMovie ? 'movie' : 'series', imdb: x.imdbId, kitsu: x.kitsuId, episode: episode, anime: true);
+      final spot = await AnimeTmdb.find(anime, episode ?? 1);
+      return AddonTarget(
+        type: anime.isMovie ? 'movie' : 'series',
+        imdb: x.imdbId,
+        tmdb: spot?.tmdbId ?? x.tmdbId,
+        kitsu: x.kitsuId,
+        season: spot?.season ?? (anime.isMovie ? null : 1),
+        episode: episode,
+        imdbSeason: spot?.season,
+        imdbEpisode: spot?.episode,
+        anime: true,
+        title: anime.title,
+        year: anime.year,
+      );
     }
     final imdb = await (_imdb[m.key] ??= Tmdb.get('/${m.isTv ? 'tv' : 'movie'}/${m.id}/external_ids').then(
       (j) => (j['imdb_id'] as String?)?.let((s) => s.startsWith('tt') ? s : null),
