@@ -48,10 +48,6 @@ NATIVE = ENGINE / "third_party" / "rapidyenc-native"
 WRAPPER = ENGINE / "third_party" / "rapidyenc"
 PROGRAM = "./cmd/vyse-usenet"
 LIBRARY = "./cmd/libvyse-usenet"
-# The iPhone and Apple TV library: this engine and the torrent engine in one Go program
-APPLE = HERE.parent / "apple"
-GO_SHIM = HERE.parent.parent / "torrserver_flutter" / "tool" / "go-shim"
-TORRSERVER_TAG = "MatriX.151"  # (as the torrent engine's own build scripts in GO_SHIM)
 IOS_MIN = "15.5"
 TVOS_MIN = "17.0"
 
@@ -229,15 +225,9 @@ def build_apple_library(target: str, out: Path):
     stage = ENGINE / "build" / name
     shutil.rmtree(stage, ignore_errors=True)
     (stage / "include").mkdir(parents=True)
-    # Both engines in one Go program (../apple/main.go says why): TorrServer's source first, at
-    # the release the torrent engine's own scripts use (its web pages come ready-made with it)
-    source = GO_SHIM / "torrserver-src"
-    if not (source / "server" / "go.mod").exists():
-        shutil.rmtree(source, ignore_errors=True)
-        run(["git", "clone", "--depth", "1", "--branch", TORRSERVER_TAG, "https://github.com/YouROK/TorrServer.git", source])
-    # (nosqlite and checklinkname=0: as the torrent engine has always been built)
-    run(["go", "build", "-buildmode=c-archive", "-trimpath", "-buildvcs=false", "-tags=nosqlite",
-         "-ldflags=-s -w -buildid= -checklinkname=0", "-o", stage / "libvyse_usenet_go.a", "."], cwd=APPLE,
+    # Usenet-only static library (no TorrServer on the no-torrents branch)
+    run(["go", "build", "-buildmode=c-archive", "-trimpath", "-buildvcs=false",
+         "-ldflags=-s -w -buildid=", "-o", stage / "libvyse_usenet_go.a", LIBRARY], cwd=ENGINE,
         env=go_env(GOOS="ios", GOARCH="arm64", CC=f"{clang} {flags}", CXX=f"{clangxx} {flags}",
                    CGO_CFLAGS=flags, CGO_LDFLAGS=flags))
     # A c-archive holds Go's own objects only: the yEnc decoder's library it links against goes
@@ -247,10 +237,11 @@ def build_apple_library(target: str, out: Path):
          WRAPPER / "librapidyenc_ios_arm64.a"])
     (stage / "libvyse_usenet_go.a").unlink()
     symbols = subprocess.check_output(["nm", "-gU", stage / "libvyse_usenet.a"], text=True, stderr=subprocess.DEVNULL)
-    for need, what in (("_rapidyenc_decode_init", "the yEnc decoder"), ("_VyseUsenetStart", "the Usenet engine"),
-                       ("_TorrServerStart", "the torrent engine")):
+    for need, what in (("_rapidyenc_decode_init", "the yEnc decoder"), ("_VyseUsenetStart", "the Usenet engine")):
         if need not in symbols:
             raise SystemExit(f"libvyse_usenet.a: {what} is not in it ({need})")
+    if "_TorrServerStart" in symbols:
+        raise SystemExit("libvyse_usenet.a: unexpected torrent engine symbol (_TorrServerStart)")
     every = subprocess.check_output(["nm", stage / "libvyse_usenet.a"], text=True, stderr=subprocess.DEVNULL)
     runtimes = sum(1 for line in every.splitlines() if line.endswith(" __rt0_arm64_ios_lib"))
     if runtimes != 1:

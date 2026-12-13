@@ -38,12 +38,12 @@ if [ "$runtimes" -ne 1 ] || [ "$helpers" -gt 1 ]; then
   echo "::error::The app must hold exactly one Go runtime (found $runtimes, with $helpers thread helpers): two crash it at launch. Both engines belong in one Go library (packages/vyse_usenet/apple)."
   exit 1
 fi
-if [ -z "$torrent" ] || [ -z "$usenet" ]; then
-  echo "::error::An engine is missing from the app (torrent: ${torrent:-no}, Usenet: ${usenet:-no})."
+if [ -n "$torrent" ]; then
+  echo "::error::Unexpected torrent engine (_TorrServerStart) found in $torrent — must be absent on no-torrents."
   exit 1
 fi
-if [ "$torrent" != "$usenet" ]; then
-  echo "::error::The two engines are in different files ($torrent, $usenet): they must be one Go library."
+if [ -z "$usenet" ]; then
+  echo "::error::Usenet engine (_VyseUsenetStart) is missing from the app."
   exit 1
 fi
-echo "One Go runtime, both engines in $torrent."
+echo "One Go runtime, Usenet engine only in $usenet (no torrent engine)."

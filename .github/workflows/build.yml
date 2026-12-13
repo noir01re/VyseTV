@@ -336,13 +336,14 @@ jobs:
           channel: stable
           cache: true
       - run: flutter config --enable-swift-package-manager
-      # The engines: the Usenet engine and the torrent engine in ONE Go library (one Go runtime in
-      # the app; packages/vyse_usenet/apple), linked into the app by the Usenet plugin's pod, which
-      # the torrent plugin's pod depends on
-      - name: Prepare the engines
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/vyse_usenet/engine/go.mod
+      - name: Build Usenet-only iOS engine
         run: |
           rm -rf packages/vyse_usenet/ios/VyseUsenet-ios.xcframework
-          unzip -q packages/vyse_usenet/binaries/vyse-usenet-ios-arm64.xcframework.zip -d packages/vyse_usenet/ios/
+          python3 packages/vyse_usenet/tool/build_engine.py ios-arm64 /tmp/usenet-ios
+          unzip -q /tmp/usenet-ios/VyseUsenet-ios.xcframework.zip -d packages/vyse_usenet/ios/
           plutil -p packages/vyse_usenet/ios/VyseUsenet-ios.xcframework/Info.plist | grep -E 'LibraryIdentifier|SupportedPlatform'
           nm -gU packages/vyse_usenet/ios/VyseUsenet-ios.xcframework/ios-arm64/libvyse_usenet.a 2>/dev/null | grep -E ' T _(TorrServer|VyseUsenet)Start$' | sort -u
       - name: Write the server settings
