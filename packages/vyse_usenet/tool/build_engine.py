@@ -247,7 +247,7 @@ def build_apple_library(target: str, out: Path):
     if runtimes != 1:
         raise SystemExit(f"libvyse_usenet.a: {runtimes} Go runtimes in it, one wanted")
     # (Go writes a header for the main package's entry points only; Swift's declares both sets)
-    (stage / "libvyse_usenet_go.h").unlink()
+    (stage / "libvyse_usenet_go.h").unlink(missing_ok=True)
     shutil.copyfile(HERE.parent / "ios" / "Classes" / "VyseUsenetEngine.h", stage / "include" / "VyseUsenetEngine.h")
     framework = stage / f"{name}.xcframework"
     run(["xcodebuild", "-create-xcframework", "-library", stage / "libvyse_usenet.a",
