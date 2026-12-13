@@ -405,8 +405,22 @@ jobs:
             printf '%s' "$SERVER_CONFIG" | base64 -d > lib/data/server_config.dart
             grep -q updateListAddresses lib/data/server_config.dart
           fi
+      - name: Decode Android release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${{ runner.temp }}/vysetv-release.p12"
+            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/vysetv-release.p12" >> "$GITHUB_ENV"
+          fi
       - run: flutter pub get
-      - run: flutter build apk --release --split-per-abi
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
           name: vysetv-android
