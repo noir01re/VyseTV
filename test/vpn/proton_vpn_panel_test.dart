@@ -13,6 +13,8 @@ class _FakeProtonVpnService extends ProtonVpnService {
   int logoutCalls = 0;
   bool? lastAutoConnect;
   ProtonSelectionMode? lastMode;
+  String? lastHvToken;
+  String? lastHvType;
   ProtonAuthResult nextLoginResult = const ProtonAuthFailure(message: 'Invalid');
 
   @override
@@ -113,6 +115,8 @@ class _FakeProtonVpnService extends ProtonVpnService {
     String? humanVerificationToken,
     String? humanVerificationType,
   }) async {
+    lastHvToken = humanVerificationToken;
+    lastHvType = humanVerificationType;
     return nextLoginResult;
   }
 
@@ -282,5 +286,60 @@ void main() {
       find.text('Sign in to Proton VPN under Settings → Playback → Network.'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('Sign-in dialog forwards CAPTCHA token on retry', (tester) async {
+    final service = _FakeProtonVpnService(const ProtonVpnState());
+    addTearDown(service.dispose);
+    service.nextLoginResult = const ProtonAuthCaptchaRequired(
+      humanVerificationToken: 'hv-tok-123',
+      methods: ['captcha'],
+      message: 'Human verification required',
+      webUrl: 'https://verify.proton.me/?methods=captcha&token=hv-tok-123',
+    );
+
+    await tester.pumpWidget(_wrap(ProtonVpnPanel(service: service)));
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Proton email or username'),
+      'user@proton.me',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'hunter2',
+    );
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(FilledButton, 'Sign in'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(service.lastHvToken, isNull);
+    expect(find.text('Verification required'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, 'Retry sign in'), findsOneWidget);
+
+    service.nextLoginResult = ProtonAuthSuccess(
+      session: ProtonSession(
+        uid: 'u1',
+        accessToken: 'a1',
+        refreshToken: 'r1',
+        userId: 'id1',
+        scopes: const ['full'],
+        twoFactorEnabled: false,
+        username: 'user@proton.me',
+        expiresAt: DateTime.utc(2027),
+      ),
+      requiresTwoFactor: false,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Retry sign in'));
+    await tester.pumpAndSettle();
+
+    expect(service.lastHvToken, 'hv-tok-123');
+    expect(service.lastHvType, 'captcha');
   });
 }

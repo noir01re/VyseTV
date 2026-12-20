@@ -558,20 +558,33 @@ class _ProtonLoginDialogState extends State<_ProtonLoginDialog> {
     final password = _password.text;
     if (_busy || username.isEmpty || password.isEmpty) return;
 
+    final pendingCaptcha = _captcha;
+    final hvToken = pendingCaptcha?.humanVerificationToken.trim();
+    final hasHvToken = hvToken != null && hvToken.isNotEmpty;
+    final hvType = pendingCaptcha == null
+        ? null
+        : (pendingCaptcha.methods.contains('captcha')
+            ? 'captcha'
+            : (pendingCaptcha.methods.isNotEmpty
+                ? pendingCaptcha.methods.first
+                : 'captcha'));
+
     setState(() {
       _busy = true;
       _error = null;
-      _captcha = null;
     });
 
     try {
       final result = await widget.service.login(
         username: username,
         password: password,
+        humanVerificationToken: hasHvToken ? hvToken : null,
+        humanVerificationType: hasHvToken ? hvType : null,
       );
       if (!mounted) return;
       switch (result) {
         case ProtonAuthSuccess(:final requiresTwoFactor):
+          _captcha = null;
           if (requiresTwoFactor) {
             setState(() {
               _busy = false;
@@ -584,11 +597,19 @@ class _ProtonLoginDialogState extends State<_ProtonLoginDialog> {
           setState(() {
             _busy = false;
             _captcha = result;
+            if (hasHvToken) {
+              _error = 'Verification was not accepted yet. Complete the '
+                  'updated link below, then retry sign in.';
+            }
           });
-        case ProtonAuthFailure(:final message):
+        case ProtonAuthFailure(:final message, :final code):
           setState(() {
             _busy = false;
-            _error = message;
+            _captcha = null;
+            _error = code == 12087
+                ? '$message (CAPTCHA token rejected or expired — sign in again '
+                    'to get a fresh verification link.)'
+                : message;
           });
       }
     } catch (e) {
@@ -698,10 +719,9 @@ class _ProtonLoginDialogState extends State<_ProtonLoginDialog> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${_captcha!.message} Linux desktop does not include an '
-                      'embedded browser for CAPTCHA verification. Complete '
-                      'verification in your browser at account.proton.me, then '
-                      'try signing in again.',
+                      '${_captcha!.message} Open the link below in your '
+                      'browser to complete verification, then click '
+                      '"Retry sign in" (do not close this dialog).',
                       style: TextStyle(
                         fontSize: 12.5,
                         color: VyseColors.textDim,
@@ -755,7 +775,9 @@ class _ProtonLoginDialogState extends State<_ProtonLoginDialog> {
                 ? 'Working…'
                 : _needsTwoFactor
                     ? 'Verify'
-                    : 'Sign in',
+                    : _captcha != null
+                        ? 'Retry sign in'
+                        : 'Sign in',
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
         ),
