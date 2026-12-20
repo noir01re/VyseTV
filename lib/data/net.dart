@@ -22,14 +22,20 @@ import 'vpn/proton_vpn_service.dart' show ProtonVpnService;
 /// has no answer for, or when it can't be reached (see [EncryptedDns]). TLS always verifies the
 /// real hostname. Names that spell out their address (sslip.io and nip.io names) go straight to
 /// it when nothing else answers.
-final http.Client netClient = IOClient(
-  HttpClient()
-    ..connectionTimeout = const Duration(seconds: 12)
-    ..idleTimeout = const Duration(seconds: 10)
-    ..maxConnectionsPerHost = 8
-    ..findProxy = ProtonVpnProxy.findProxyForClient
-    ..connectionFactory = _connect,
-);
+final HttpClient _netHttpClient = HttpClient()
+  ..connectionTimeout = const Duration(seconds: 12)
+  ..idleTimeout = const Duration(seconds: 10)
+  ..maxConnectionsPerHost = 8
+  ..findProxy = ProtonVpnProxy.findProxyForClient
+  ..connectionFactory = _connect;
+
+final http.Client netClient = IOClient(_netHttpClient);
+
+/// Forcibly closes [netClient]'s underlying [HttpClient] (used before a worker isolate exits so
+/// open sockets and TLS handles are never orphaned).
+void forceCloseNetClient() {
+  _netHttpClient.close(force: true);
+}
 
 /// A fresh client that gets through the same way (for code that closes its clients, like the
 /// account server's live connection).
@@ -348,8 +354,8 @@ abstract final class EncryptedDns {
   @visibleForTesting
   static List<Uri> fallbackServers = [Uri.parse('https://cloudflare-dns.com/dns-query'), Uri.parse('https://1.1.1.1/dns-query')];
 
-  /// Drops every kept answer and connection to a server (the setting changed, or a test's next case).
-  @visibleForTesting
+  /// Drops every kept answer and connection to a server (the setting changed, a worker isolate is
+  /// exiting, or a test's next case).
   static void forget() {
     _answers.clear();
     _down.clear();
@@ -684,7 +690,8 @@ Future<List<InternetAddress>> _serverAddresses(String host) async {
 /// at [_serverAddresses].
 HttpClient _dohClient(Uri server) => _dohClients['$server'] ??= HttpOverrides.runWithHttpOverrides(HttpClient.new, _Plain())
   ..connectionTimeout = const Duration(seconds: 5)
-  ..idleTimeout = const Duration(seconds: 30)
+  ..idleTimeout = const Duration(seconds: 15)
+  ..maxConnectionsPerHost = 4
   ..findProxy = ((_) => 'DIRECT')
   ..connectionFactory = (uri, _, _) async {
     final host = uri.host;

@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vyse_tv/data/net.dart';
+import 'package:vyse_tv/data/sources/plugins/js_plugins.dart';
 import 'package:vyse_tv/mpv/player/player_native.dart';
 
 class _FallbackOverrides extends HttpOverrides {
@@ -158,6 +159,57 @@ void main() {
         ),
         '',
       );
+    });
+  });
+
+  group('js_plugins checkHostForTest', () {
+    final originalLookup = EncryptedDns.systemLookup;
+
+    tearDown(() {
+      EncryptedDns.systemLookup = originalLookup;
+      ProtonVpnProxy.resetAdopted();
+    });
+
+    test('skips DNS lookup when Proton VPN proxy is active', () async {
+      var lookupCalls = 0;
+      EncryptedDns.systemLookup = (host, {type = InternetAddressType.any}) async {
+        lookupCalls++;
+        return [InternetAddress('127.0.0.1')];
+      };
+      ProtonVpnProxy.adopt('127.0.0.1:41234');
+
+      await checkHostForTest(Uri.parse('https://example.com/path'));
+      expect(lookupCalls, 0);
+    });
+
+    test('still rejects non-http(s) schemes and plainly local hosts when Proton VPN proxy is active', () async {
+      ProtonVpnProxy.adopt('127.0.0.1:41234');
+
+      await expectLater(checkHostForTest(Uri.parse('file:///etc/passwd')), throwsStateError);
+      await expectLater(checkHostForTest(Uri.parse('ftp://example.com/a')), throwsStateError);
+      for (final local in [
+        'http://127.0.0.1:8080/',
+        'http://192.168.1.1/',
+        'http://10.0.0.1/',
+        'http://localhost/',
+        'http://nas.local/',
+        'http://app.localhost/',
+        'http://svc.internal/',
+      ]) {
+        await expectLater(checkHostForTest(Uri.parse(local)), throwsStateError, reason: 'Expected rejection for $local');
+      }
+    });
+
+    test('performs DNS lookup and rejects private resolution when Proton VPN proxy is inactive', () async {
+      var lookupCalls = 0;
+      EncryptedDns.systemLookup = (host, {type = InternetAddressType.any}) async {
+        lookupCalls++;
+        return [InternetAddress('127.0.0.1')];
+      };
+      ProtonVpnProxy.adopt(null);
+
+      await expectLater(checkHostForTest(Uri.parse('https://rebind.example/path')), throwsStateError);
+      expect(lookupCalls, 1);
     });
   });
 }

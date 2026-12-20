@@ -1272,10 +1272,15 @@ Future<List<FoundStream>> runPlugin(String code, Map<String, Object?> query, {St
       // (and Encrypted DNS / Proton VPN proxy, which the engine's isolate can't read from the main isolate)
       final dns = EncryptedDns.carry();
       final vpnProxy = ProtonVpnProxy.carry();
-      res = await _Engines.run(() => Isolate.run(() {
+      res = await _Engines.run(() => Isolate.run(() async {
         EncryptedDns.adopt(dns);
         ProtonVpnProxy.adopt(vpnProxy);
-        return _execute(script, query, helpers, memoryLimit: memory);
+        try {
+          return await _execute(script, query, helpers, memoryLimit: memory);
+        } finally {
+          forceCloseNetClient();
+          EncryptedDns.forget();
+        }
       }), _runTimeout + const Duration(seconds: 5));
     } on TimeoutException {
       PluginLog.add(name, ['stopped: no answer in ${(_runTimeout + const Duration(seconds: 5)).inSeconds} s']);
@@ -1320,10 +1325,15 @@ Future<Object?> callPlugin(String code, String entry, Map<String, Object?> args,
     final dns = EncryptedDns.carry();
     final vpnProxy = ProtonVpnProxy.carry();
     try {
-      res = await _Engines.run(() => Isolate.run(() {
+      res = await _Engines.run(() => Isolate.run(() async {
         EncryptedDns.adopt(dns);
         ProtonVpnProxy.adopt(vpnProxy);
-        return _execute(script, args, helpers, entry: entry, memoryLimit: memory);
+        try {
+          return await _execute(script, args, helpers, entry: entry, memoryLimit: memory);
+        } finally {
+          forceCloseNetClient();
+          EncryptedDns.forget();
+        }
       }), _runTimeout + const Duration(seconds: 5));
     } on TimeoutException {
       PluginLog.add(name, ['$entry stopped: no answer in ${(_runTimeout + const Duration(seconds: 5)).inSeconds} s']);
@@ -1485,9 +1495,13 @@ bool isPrivateAddress(InternetAddress a) {
   return false;
 }
 
+@visibleForTesting
+Future<void> checkHostForTest(Uri u) => _checkHost(u);
+
 Future<void> _checkHost(Uri u) async {
   if (u.scheme != 'http' && u.scheme != 'https') throw StateError('only http and https links');
   if (_plainlyLocal(u)) throw StateError("this device's network is off limits");
+  if (ProtonVpnProxy.activeHostPort != null && ProtonVpnProxy.activeHostPort!.isNotEmpty) return;
   final host = u.host.toLowerCase();
   final literal = InternetAddress.tryParse(host);
   // (with Encrypted DNS on, the addresses the request will be sent to: the chosen server's)
