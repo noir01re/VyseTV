@@ -68,6 +68,7 @@ class _FakeLocalProxy extends ProtonLocalProxy {
 
   int startCalls = 0;
   int stopCalls = 0;
+  final List<String?> stopReasons = <String?>[];
   int updateUpstreamCalls = 0;
   Completer<void>? startGate;
 
@@ -116,8 +117,9 @@ class _FakeLocalProxy extends ProtonLocalProxy {
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop({String? reason}) async {
     stopCalls++;
+    stopReasons.add(reason);
     _running = false;
   }
 }
@@ -1546,6 +1548,26 @@ void main() {
       expect(service.state.isConnected, isFalse);
       expect(instanceResetCalls, 3);
       expect(staticResetCalls, 3);
+      expect(proxy.stopReasons, <String?>['disconnect', 'disconnect']);
+    });
+
+    test('passes stop reason on disconnect, logout, and dispose', () async {
+      final storage = ProtonStorage(store: _InMemoryStore());
+      await storage.writeSession(_sampleSession());
+      final proxy = _FakeLocalProxy();
+      final service = ProtonVpnService(
+        storage: storage,
+        api: _StubProtonApi(storage: storage),
+        proxy: proxy,
+        prefsStore: _InMemoryPrefsStore(),
+      );
+
+      await service.init();
+      await service.disconnect();
+      await service.logout();
+      service.dispose();
+
+      expect(proxy.stopReasons, <String?>['disconnect', 'logout', 'dispose']);
     });
   });
 }

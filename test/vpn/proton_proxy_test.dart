@@ -1427,6 +1427,270 @@ void main() {
 
       expect(logs.any((msg) => msg.contains('407')), isTrue);
       expect(logs.any((msg) => msg.contains('502')), isTrue);
+      expect(logs.any((msg) => msg.contains('bytesBeforeEof=0')), isTrue);
+    });
+
+    test('logs non-2xx CONNECT statusLine, redacted headers, and body snippet', () async {
+      final logs = <String>[];
+      final body = 'Route not found on this proxy node\nLine 2';
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode(
+              'HTTP/1.1 404 Not Found\r\n'
+              'Content-Type: text/plain\r\n'
+              'Proxy-Authorization: secret-should-be-redacted\r\n'
+              'Set-Cookie: session=super-secret\r\n'
+              'Content-Length: ${body.length}\r\n'
+              '\r\n'
+              '$body',
+            ),
+          );
+          await socket.flush();
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final server = _makeServer(name: 'US-FREE#121', domain: 'node-us-121.protonvpn.net');
+      final proxy = ProtonLocalProxy(
+        onLog: logs.add,
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: server, credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+      client.add(
+        latin1.encode('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n'),
+      );
+      await client.flush();
+      expect(_statusLine(await reader.readHeaders()), 'HTTP/1.1 404 Not Found');
+
+      final rejectLog = logs.firstWhere(
+        (msg) => msg.contains('Upstream CONNECT rejected with 404'),
+      );
+      expect(rejectLog, contains('server=US-FREE#121'));
+      expect(rejectLog, contains('upstream=${server.proxyHost}:${server.proxyPort}'));
+      expect(rejectLog, contains('attempt=1'));
+      expect(rejectLog, contains('statusLine="HTTP/1.1 404 Not Found"'));
+      expect(rejectLog, contains('Content-Type: text/plain'));
+      expect(rejectLog, contains('Proxy-Authorization: [REDACTED]'));
+      expect(rejectLog, contains('Set-Cookie: [REDACTED]'));
+      expect(rejectLog, isNot(contains('secret-should-be-redacted')));
+      expect(rejectLog, isNot(contains('super-secret')));
+      expect(rejectLog, contains('bodyLen=${body.length}'));
+      expect(rejectLog, contains(r'Route not found on this proxy node\nLine 2'));
+    });
+
+    test('logs 2xx CONNECT with server, upstream, and authority', () async {
+      final logs = <String>[];
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
+          await socket.flush();
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final server = _makeServer(name: 'NL-FREE#42', domain: 'node-nl-42.protonvpn.net');
+      final proxy = ProtonLocalProxy(
+        onLog: logs.add,
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: server, credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+      client.add(
+        latin1.encode('CONNECT stream.example:443 HTTP/1.1\r\nHost: stream.example:443\r\n\r\n'),
+      );
+      await client.flush();
+      expect(
+        _statusLine(await reader.readHeaders()),
+        'HTTP/1.1 200 Connection Established',
+      );
+
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('Upstream CONNECT 200 for stream.example:443') &&
+              msg.contains('server=NL-FREE#42') &&
+              msg.contains('upstream=${server.proxyHost}:${server.proxyPort}'),
+        ),
+        isTrue,
+      );
+    });
+
+    test('logs partial bytesBeforeEof when upstream closes mid-headers', () async {
+      final logs = <String>[];
+      final partial = 'HTTP/1.1 404 Not';
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(latin1.encode(partial));
+          await socket.flush();
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        onLog: logs.add,
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+      client.add(
+        latin1.encode('CONNECT eof.example:443 HTTP/1.1\r\nHost: eof.example:443\r\n\r\n'),
+      );
+      await client.flush();
+      expect(_statusLine(await reader.readHeaders()), 'HTTP/1.1 502 Bad Gateway');
+
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('bytesBeforeEof=${partial.length}') &&
+              msg.contains('snippet="$partial"'),
+        ),
+        isTrue,
+      );
+    });
+
+    test('distinguishes connectTimeout vs headerTimeout in CONNECT logs', () async {
+      final logs = <String>[];
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          // Hold open without responding to trigger headerTimeout.
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      // 1) connectTimeout
+      final connectTimeoutProxy = ProtonLocalProxy(
+        connectTimeout: const Duration(milliseconds: 80),
+        headerTimeout: const Duration(milliseconds: 500),
+        onLog: logs.add,
+        upstreamConnector: (host, port) async {
+          throw TimeoutException('connect timed out');
+        },
+      );
+      addTearDown(connectTimeoutProxy.stop);
+      await connectTimeoutProxy.start(
+        server: _makeServer(),
+        credentials: _makeCreds(),
+      );
+
+      final client1 = await _connectProxy(connectTimeoutProxy);
+      final reader1 = _SocketHarness(client1);
+      addTearDown(reader1.dispose);
+      client1.add(
+        latin1.encode('CONNECT slow-connect.example:443 HTTP/1.1\r\nHost: slow-connect.example:443\r\n\r\n'),
+      );
+      await client1.flush();
+      expect(_statusLine(await reader1.readHeaders()), 'HTTP/1.1 502 Bad Gateway');
+
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('slow-connect.example:443') &&
+              msg.contains('in connect') &&
+              msg.contains('connectTimeout='),
+        ),
+        isTrue,
+      );
+
+      // 2) headerTimeout
+      final headerTimeoutProxy = ProtonLocalProxy(
+        connectTimeout: const Duration(milliseconds: 500),
+        headerTimeout: const Duration(milliseconds: 80),
+        onLog: logs.add,
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(headerTimeoutProxy.stop);
+      await headerTimeoutProxy.start(
+        server: _makeServer(),
+        credentials: _makeCreds(),
+      );
+
+      final client2 = await _connectProxy(headerTimeoutProxy);
+      final reader2 = _SocketHarness(client2);
+      addTearDown(reader2.dispose);
+      client2.add(
+        latin1.encode('CONNECT slow-hdr.example:443 HTTP/1.1\r\nHost: slow-hdr.example:443\r\n\r\n'),
+      );
+      await client2.flush();
+      expect(_statusLine(await reader2.readHeaders()), 'HTTP/1.1 502 Bad Gateway');
+
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('slow-hdr.example:443') &&
+              msg.contains('in read-headers') &&
+              msg.contains('headerTimeout='),
+        ),
+        isTrue,
+      );
+    });
+
+    test('logs updateUpstream and stop reason transitions', () async {
+      final logs = <String>[];
+      final proxy = ProtonLocalProxy(onLog: logs.add);
+      final serverA = _makeServer(name: 'US-FREE#1', domain: 'node-us-1.protonvpn.net');
+      final serverB = _makeServer(name: 'NL-FREE#2', domain: 'node-nl-2.protonvpn.net');
+
+      await proxy.start(server: serverA, credentials: _makeCreds());
+      proxy.updateUpstream(server: serverB);
+      await proxy.stop(reason: 'user-disconnect');
+
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('Local proxy upstream updated:') &&
+              msg.contains('US-FREE#1 (${serverA.proxyHost}:${serverA.proxyPort})') &&
+              msg.contains('NL-FREE#2 (${serverB.proxyHost}:${serverB.proxyPort})'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.any(
+          (msg) =>
+              msg.contains('Local proxy stopped:') &&
+              msg.contains('NL-FREE#2') &&
+              msg.contains('(reason: user-disconnect)'),
+        ),
+        isTrue,
+      );
     });
   });
 }

@@ -49,7 +49,7 @@ class _FakeProtonVpnService extends ProtonVpnService {
   }
 
   @override
-  Future<void> disconnect() async {
+  Future<void> disconnect({String reason = 'disconnect'}) async {
     disconnectCalls++;
     setStateForTest(
       _fakeState.copyWith(

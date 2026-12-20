@@ -395,7 +395,7 @@ class ProtonVpnService extends ChangeNotifier {
   Future<void> logout() async {
     _epoch++;
     _connectInFlight = null;
-    await disconnect();
+    await disconnect(reason: 'logout');
     try {
       await _api.logout();
     } finally {
@@ -605,7 +605,7 @@ class ProtonVpnService extends ChangeNotifier {
       if (_isStale(myEpoch)) return;
       if (_isInvalidRefreshToken(e)) {
         _cachedCredentials = null;
-        await disconnect();
+        await disconnect(reason: 'session-expired-hotswap');
         if (_disposed) return;
         _state = _state.copyWith(
           status: ProtonVpnStatus.error,
@@ -720,7 +720,7 @@ class ProtonVpnService extends ChangeNotifier {
 
       if (_isStale(myEpoch)) {
         if (startedProxy) {
-          await _proxy.stop();
+          await _proxy.stop(reason: 'connect-stale-epoch');
         }
         return;
       }
@@ -729,7 +729,7 @@ class ProtonVpnService extends ChangeNotifier {
       await nextPrefs.save(_prefsStore);
       if (_isStale(myEpoch)) {
         if (startedProxy) {
-          await _proxy.stop();
+          await _proxy.stop(reason: 'connect-stale-epoch');
         }
         return;
       }
@@ -748,12 +748,12 @@ class ProtonVpnService extends ChangeNotifier {
     } catch (e) {
       if (_isStale(myEpoch)) {
         if (startedProxy) {
-          await _proxy.stop();
+          await _proxy.stop(reason: 'connect-stale-epoch');
         }
         return;
       }
       _cancelRefreshTimer();
-      await _proxy.stop();
+      await _proxy.stop(reason: 'connect-error');
       if (_isStale(myEpoch)) return;
       final invalidated = _isInvalidRefreshToken(e);
       if (invalidated) {
@@ -773,12 +773,12 @@ class ProtonVpnService extends ChangeNotifier {
     }
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect({String reason = 'disconnect'}) async {
     final wasActive = _state.isConnected || _state.isConnecting;
     final myEpoch = ++_epoch;
     _connectInFlight = null;
     _cancelRefreshTimer();
-    await _proxy.stop();
+    await _proxy.stop(reason: reason);
     if (_isStale(myEpoch)) return;
     final nextPrefs = _state.preferences.copyWith(enabled: false);
     await nextPrefs.save(_prefsStore);
@@ -850,7 +850,7 @@ class ProtonVpnService extends ChangeNotifier {
       if (_isStale(myEpoch)) return null;
       if (_isInvalidRefreshToken(e)) {
         _cachedCredentials = null;
-        await disconnect();
+        await disconnect(reason: 'session-expired-refresh');
         if (_disposed) return null;
         _authInvalidatedEpoch = _epoch;
         _state = _state.copyWith(
@@ -929,7 +929,7 @@ class ProtonVpnService extends ChangeNotifier {
     _epoch++;
     _connectInFlight = null;
     _cancelRefreshTimer();
-    unawaited(_proxy.stop());
+    unawaited(_proxy.stop(reason: 'dispose'));
     if (_ownsApi) {
       _api.close();
     }

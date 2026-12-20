@@ -185,6 +185,7 @@ class ProtonLocalProxy {
                 SecureSocket.connect(host, port, timeout: connectTimeout)),
         _directConnector = directConnector ??
             ((host, port) => Socket.connect(host, port, timeout: connectTimeout)),
+        _connectTimeout = connectTimeout,
         _headerTimeout = headerTimeout,
         _halfCloseTimeout = halfCloseTimeout,
         _idleTimeout = idleTimeout,
@@ -196,6 +197,7 @@ class ProtonLocalProxy {
 
   final UpstreamConnector _upstreamConnector;
   final UpstreamConnector _directConnector;
+  final Duration _connectTimeout;
   final Duration _headerTimeout;
   final Duration _halfCloseTimeout;
   final Duration _idleTimeout;
@@ -299,13 +301,35 @@ class ProtonLocalProxy {
     ProtonLogicalServer? server,
     ProtonProxyCredentials? credentials,
   }) {
+    final prevServer = _server;
     if (server != null) _server = server;
     if (credentials != null) _credentials = credentials;
+
+    if (server != null) {
+      final prevLabel = prevServer == null
+          ? 'none'
+          : '${prevServer.name} (${prevServer.proxyHost}:${prevServer.proxyPort})';
+      final nextLabel = '${server.name} (${server.proxyHost}:${server.proxyPort})';
+      _log(
+        'Local proxy upstream updated: $prevLabel -> $nextLabel'
+        '${credentials != null ? ' (credentials refreshed)' : ''}',
+      );
+    } else if (credentials != null) {
+      final currentLabel = prevServer == null
+          ? 'none'
+          : '${prevServer.name} (${prevServer.proxyHost}:${prevServer.proxyPort})';
+      _log('Local proxy credentials updated (upstream $currentLabel)');
+    }
   }
 
   /// Closes the listener and destroys all active client and upstream sockets.
   /// Safe to call multiple times.
-  Future<void> stop() async {
+  Future<void> stop({String? reason}) async {
+    final wasRunning = isRunning;
+    final stoppedPort = _port;
+    final activeCount = _activeClientSockets.length;
+    final activeServer = _server;
+
     _lifecycleEpoch++;
     _startInFlight = null;
 
@@ -328,6 +352,16 @@ class ProtonLocalProxy {
       try {
         await serverSocket.close();
       } catch (_) {}
+    }
+
+    if (wasRunning || (reason != null && reason.isNotEmpty)) {
+      final suffix =
+          reason != null && reason.isNotEmpty ? ' (reason: $reason)' : '';
+      final target = wasRunning
+          ? 'port=$stoppedPort active=$activeCount '
+            'upstream=${activeServer != null ? '${activeServer.name} (${activeServer.proxyHost}:${activeServer.proxyPort})' : 'none'}'
+          : 'not running';
+      _log('Local proxy stopped: $target$suffix');
     }
   }
 
@@ -448,6 +482,7 @@ class ProtonLocalProxy {
       _BufferedSocketReader? upstreamReader;
       var keepUpstreamForLoop = false;
       var headersSent = false;
+      var phase = 'connect';
 
       try {
         final socket =
@@ -461,6 +496,7 @@ class ProtonLocalProxy {
         _activeSockets.add(upstream);
         upstreamReader = _BufferedSocketReader(upstream);
 
+        phase = 'send-connect';
         final connectRequest = StringBuffer()
           ..write('CONNECT ${authority.formatted} HTTP/1.1\r\n')
           ..write('Host: ${authority.formatted}\r\n')
@@ -470,14 +506,18 @@ class ProtonLocalProxy {
         upstream.add(latin1.encode(connectRequest.toString()));
         await upstream.flush();
 
+        phase = 'read-headers';
         final respHeaderBytes = await upstreamReader.readHeaders(
           _maxHeaderBytes,
           headerTimeout: _headerTimeout,
         );
         if (respHeaderBytes == null) {
+          final eofBytes = upstreamReader.takeBufferedBytes();
           _log(
             'Upstream CONNECT returned empty/incomplete headers (502) '
-            'for ${authority.formatted}',
+            'for ${authority.formatted} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort} '
+            'bytesBeforeEof=${eofBytes.length}${_formatEofSnippetSuffix(eofBytes)})',
           );
           await _sendError(client, 502, 'Bad Gateway');
           return;
@@ -487,7 +527,8 @@ class ProtonLocalProxy {
         if (response == null) {
           _log(
             'Upstream CONNECT returned malformed headers (502) '
-            'for ${authority.formatted}',
+            'for ${authority.formatted} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort})',
           );
           await _sendError(client, 502, 'Bad Gateway');
           return;
@@ -530,6 +571,10 @@ class ProtonLocalProxy {
         }
 
         if (response.statusCode >= 200 && response.statusCode < 300) {
+          _log(
+            'Upstream CONNECT ${response.statusCode} for ${authority.formatted} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort})',
+          );
           headersSent = true;
           client.add(
             latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
@@ -540,9 +585,22 @@ class ProtonLocalProxy {
           return;
         }
 
+        final declaredLength = _parseContentLength(response.headers);
+        final bodyBytes = await upstreamReader.readBodySnippet(
+          maxBytes: declaredLength == null
+              ? _diagBodyMaxBytes
+              : (declaredLength < _diagBodyMaxBytes
+                  ? declaredLength
+                  : _diagBodyMaxBytes),
+          timeout: _diagBodyTimeout,
+        );
         _log(
           'Upstream CONNECT rejected with ${response.statusCode} '
-          'for ${authority.formatted} (attempt ${attempt + 1})',
+          'for ${authority.formatted} '
+          '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort} '
+          'attempt=${attempt + 1} statusLine="${response.statusLine}" '
+          'headers=${_formatHeadersForLog(response.headers)} '
+          '${_formatBodySnippet(bodyBytes)})',
         );
         headersSent = true;
         await _sendRawResponseHeaders(
@@ -555,14 +613,31 @@ class ProtonLocalProxy {
       } on _HeaderTooLargeException {
         _log(
           'Upstream CONNECT response headers too large (502) '
-          'for ${authority.formatted}',
+          'for ${authority.formatted} '
+          '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort})',
         );
         if (!headersSent) {
           await _sendError(client, 502, 'Bad Gateway');
         }
         return;
       } catch (error) {
-        _log('Upstream CONNECT failed for ${authority.formatted}: $error');
+        if (error is TimeoutException) {
+          final timeoutLabel = phase == 'read-headers'
+              ? 'headerTimeout=$_headerTimeout'
+              : 'connectTimeout=$_connectTimeout';
+          _log(
+            'Upstream CONNECT timed out in $phase ($timeoutLabel) '
+            'for ${authority.formatted} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort}): '
+            '$error',
+          );
+        } else {
+          _log(
+            'Upstream CONNECT failed in $phase for ${authority.formatted} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort}): '
+            '$error',
+          );
+        }
         if (!headersSent) {
           await _sendError(client, 502, 'Bad Gateway');
         }
@@ -730,9 +805,12 @@ class ProtonLocalProxy {
           headerTimeout: _headerTimeout,
         );
         if (respHeaderBytes == null) {
+          final eofBytes = upstreamReader.takeBufferedBytes();
           _log(
             'Upstream HTTP returned empty/incomplete headers (502) '
-            'for ${targetInfo.absoluteForm}',
+            'for ${targetInfo.absoluteForm} '
+            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort} '
+            'bytesBeforeEof=${eofBytes.length}${_formatEofSnippetSuffix(eofBytes)})',
           );
           await _sendError(client, 502, 'Bad Gateway');
           return;
@@ -1059,6 +1137,61 @@ class ProtonLocalProxy {
 
 class _HeaderTooLargeException implements Exception {
   const _HeaderTooLargeException();
+}
+
+const int _diagBodyMaxBytes = 512;
+const Duration _diagBodyTimeout = Duration(milliseconds: 1500);
+const int _eofSnippetMaxBytes = 128;
+
+const Set<String> _redactedHeaderNames = <String>{
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-pm-uid',
+};
+
+int? _parseContentLength(List<_HeaderEntry> headers) {
+  for (final header in headers) {
+    if (header.name.toLowerCase() == 'content-length') {
+      final parsed = int.tryParse(header.value.trim());
+      if (parsed != null && parsed >= 0) return parsed;
+    }
+  }
+  return null;
+}
+
+String _formatHeadersForLog(List<_HeaderEntry> headers) {
+  if (headers.isEmpty) return '{}';
+  final parts = <String>[];
+  for (final header in headers) {
+    final lower = header.name.toLowerCase();
+    final value =
+        _redactedHeaderNames.contains(lower) ? '[REDACTED]' : header.value;
+    parts.add('${header.name}: $value');
+  }
+  return '{${parts.join(', ')}}';
+}
+
+String _escapeForLog(Uint8List bytes) {
+  if (bytes.isEmpty) return '';
+  final decoded = utf8.decode(bytes, allowMalformed: true);
+  return decoded
+      .replaceAll('\r', r'\r')
+      .replaceAll('\n', r'\n');
+}
+
+String _formatBodySnippet(Uint8List bytes) {
+  if (bytes.isEmpty) return 'body=<empty>';
+  return 'bodyLen=${bytes.length} body="${_escapeForLog(bytes)}"';
+}
+
+String _formatEofSnippetSuffix(Uint8List bytes) {
+  if (bytes.isEmpty) return '';
+  final capped = bytes.length > _eofSnippetMaxBytes
+      ? Uint8List.sublistView(bytes, 0, _eofSnippetMaxBytes)
+      : bytes;
+  return ' snippet="${_escapeForLog(capped)}"';
 }
 
 class _HeaderEntry {
@@ -1493,6 +1626,36 @@ class _BufferedSocketReader {
       return Uint8List(0);
     }
     return _consume(_bufferedLength);
+  }
+
+  /// Reads up to [maxBytes] of body bytes within [timeout], gracefully
+  /// returning any bytes already buffered/received on EOF, timeout, or error.
+  Future<Uint8List> readBodySnippet({
+    required int maxBytes,
+    required Duration timeout,
+  }) async {
+    if (maxBytes <= 0) return Uint8List(0);
+    if (_bufferedLength >= maxBytes) {
+      return _consume(maxBytes);
+    }
+    if (_done || _disposed) {
+      final count = _bufferedLength < maxBytes ? _bufferedLength : maxBytes;
+      return count > 0 ? _consume(count) : Uint8List(0);
+    }
+
+    final deadline = DateTime.now().add(timeout);
+    try {
+      while (_bufferedLength < maxBytes && !_done && !_disposed) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        await _waitForData().timeout(remaining);
+      }
+    } catch (_) {
+      // Timeout or socket error while reading diagnostic body snippet.
+    }
+
+    final count = _bufferedLength < maxBytes ? _bufferedLength : maxBytes;
+    return count > 0 ? _consume(count) : Uint8List(0);
   }
 
   /// Flushes any buffered bytes to [destination] and forwards all subsequent
