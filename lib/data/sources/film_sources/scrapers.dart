@@ -1184,8 +1184,9 @@ Future<List<FoundStream>> lookmovie(FilmQuery q) async {
     return am?[1];
   }
 
+  final vpnExtra = (ProtonVpnProxy.activeHostPort?.isNotEmpty ?? false) ? const Duration(seconds: 4) : Duration.zero;
   try {
-    final tmdb = await tmdbJson('/${tv ? 'tv' : 'movie'}/${q.id}', timeout: const Duration(seconds: 3));
+    final tmdb = await tmdbJson('/${tv ? 'tv' : 'movie'}/${q.id}', timeout: const Duration(seconds: 3) + vpnExtra);
     final title = (firstTruthy([dig(tmdb, ['title']), dig(tmdb, ['name'])]) as String?) ?? '';
     final date = '${firstTruthy([dig(tmdb, ['first_air_date']), dig(tmdb, ['release_date'])]) ?? ''}';
     final year = date.length >= 4 ? date.substring(0, 4) : date;
@@ -1196,7 +1197,7 @@ Future<List<FoundStream>> lookmovie(FilmQuery q) async {
     for (final b in domains) {
       try {
         final h = {...headersBase, 'Accept': 'application/json', 'Referer': '$b/', 'X-Requested-With': 'XMLHttpRequest'};
-        final data = await fetchJson('$b/api/v1/$typeStr/do-search/?q=${Uri.encodeComponent(title)}', headers: h, timeout: const Duration(seconds: 4));
+        final data = await fetchJson('$b/api/v1/$typeStr/do-search/?q=${Uri.encodeComponent(title)}', headers: h, timeout: const Duration(seconds: 4) + vpnExtra);
         final results = dig(data, ['result']);
         if (results is List && results.isNotEmpty) {
           match = (results.firstWhere((r) => '${dig(r, ['year'])}' == year, orElse: () => null) ??

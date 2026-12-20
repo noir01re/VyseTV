@@ -23,11 +23,22 @@ class StreamProxy {
 
   HttpServer? _server;
   Future<HttpServer>? _starting;
-  final _client = HttpClient()
+  HttpClient _client = _createClient();
+
+  static HttpClient _createClient() => HttpClient()
     ..autoUncompress = false
     ..idleTimeout = const Duration(seconds: 15)
     ..maxConnectionsPerHost = 16
     ..connectionTimeout = const Duration(seconds: 10);
+
+  /// Replaces [_client] with a fresh [HttpClient] pool and gracefully closes the previous one
+  /// (`force: false`) so in-flight media segment downloads aren't aborted abruptly on VPN
+  /// connect, disconnect, or server switch.
+  void resetClientPool() {
+    final previous = _client;
+    _client = _createClient();
+    previous.close(force: false);
+  }
   final _vod = <String, String>{}; // finished (VOD) playlists never change; keep their text
   final _hosts = <String, Map<String, String>>{}; // hosts that want their own headers (anime sources)
   final _exact = <String>{}; // of those, the ones that get nothing else (a link you pasted)

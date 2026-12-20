@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../net.dart' show ProtonVpnProxy, netClient;
 import '../subtitles/subtitles.dart' show SubtitleTrack;
 
 /// A playable stream. [referrer] and [userAgent] go to mpv's own options; [headers] go to
@@ -161,8 +162,13 @@ const List<_Shard> _shards = [
   (shard: 'cancun', name: 'Cancun', key: 'Quasar', audio: 'Spanish', extra: {}, altTitle: false, germanTitle: false),
 ];
 
+Duration _vpnTimeout(Duration base) =>
+    (ProtonVpnProxy.activeHostPort?.isNotEmpty ?? false)
+        ? base + const Duration(seconds: 4)
+        : base;
+
 Future<String> _get(String url, Duration timeout) async {
-  final r = await http.get(Uri.parse(url), headers: _headers).timeout(timeout);
+  final r = await netClient.get(Uri.parse(url), headers: _headers).timeout(_vpnTimeout(timeout));
   if (r.statusCode != 200) throw http.ClientException('HTTP ${r.statusCode}', Uri.parse(url));
   return r.body;
 }

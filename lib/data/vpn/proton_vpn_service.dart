@@ -240,6 +240,20 @@ class ProtonVpnService extends ChangeNotifier {
   static const int _codeInvalidRefreshToken = 10013;
   static const Duration _refreshRetryDelay = Duration(seconds: 30);
 
+  static final List<VoidCallback> _connectionPoolResetHooks = <VoidCallback>[];
+
+  /// Registers a callback invoked whenever the VPN connects, disconnects, or switches server.
+  static void registerConnectionPoolResetHook(VoidCallback hook) {
+    if (!_connectionPoolResetHooks.contains(hook)) {
+      _connectionPoolResetHooks.add(hook);
+    }
+  }
+
+  /// Removes a previously registered connection pool reset hook.
+  static void unregisterConnectionPoolResetHook(VoidCallback hook) {
+    _connectionPoolResetHooks.remove(hook);
+  }
+
   static void _defaultProxyLog(String message) {
     stderr.writeln('[proton-proxy] $message');
   }
@@ -254,6 +268,7 @@ class ProtonVpnService extends ChangeNotifier {
     Duration tokenRefreshMargin = const Duration(minutes: 2),
     Duration minRefreshDelay = const Duration(seconds: 5),
     void Function(String message)? onLog,
+    VoidCallback? onResetConnectionPools,
   })  : _storage = storage ?? ProtonStorage(),
         _clock = clock ?? DateTime.now,
         _proxy = proxy ?? ProtonLocalProxy(onLog: onLog ?? _defaultProxyLog),
@@ -261,6 +276,7 @@ class ProtonVpnService extends ChangeNotifier {
         _serverCacheTtl = serverCacheTtl,
         _tokenRefreshMargin = tokenRefreshMargin,
         _minRefreshDelay = minRefreshDelay,
+        _onResetConnectionPools = onResetConnectionPools,
         _ownsApi = api == null {
     _api = api ?? ProtonApi(storage: _storage, clock: _clock);
     _proxy.onAuthRequired = () => refreshCredentials(force: true);
@@ -275,6 +291,7 @@ class ProtonVpnService extends ChangeNotifier {
   final Duration _serverCacheTtl;
   final Duration _tokenRefreshMargin;
   final Duration _minRefreshDelay;
+  final VoidCallback? _onResetConnectionPools;
 
   ProtonVpnState _state = const ProtonVpnState();
   ProtonProxyCredentials? _cachedCredentials;
@@ -582,6 +599,7 @@ class ProtonVpnService extends ChangeNotifier {
         credentialsExpiresAt: creds.expiresAt,
         clearErrorMessage: true,
       );
+      _resetConnectionPools();
       _notify();
     } catch (e) {
       if (_isStale(myEpoch)) return;
@@ -725,6 +743,7 @@ class ProtonVpnService extends ChangeNotifier {
         preferences: nextPrefs,
       );
       _scheduleCredentialRefresh(creds);
+      _resetConnectionPools();
       _notify();
     } catch (e) {
       if (_isStale(myEpoch)) {
@@ -755,6 +774,7 @@ class ProtonVpnService extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    final wasActive = _state.isConnected || _state.isConnecting;
     final myEpoch = ++_epoch;
     _connectInFlight = null;
     _cancelRefreshTimer();
@@ -770,6 +790,9 @@ class ProtonVpnService extends ChangeNotifier {
       clearErrorMessage: true,
       preferences: nextPrefs,
     );
+    if (wasActive) {
+      _resetConnectionPools();
+    }
     _notify();
   }
 
@@ -885,6 +908,13 @@ class ProtonVpnService extends ChangeNotifier {
     if (error is StateError) return error.message;
     if (error is FormatException) return error.message;
     return error.toString();
+  }
+
+  void _resetConnectionPools() {
+    _onResetConnectionPools?.call();
+    for (final hook in List<VoidCallback>.of(_connectionPoolResetHooks)) {
+      hook();
+    }
   }
 
   void _notify() {

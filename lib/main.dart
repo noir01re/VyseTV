@@ -22,7 +22,8 @@ import 'data/party/rooms.dart' show Rooms;
 import 'data/party/voice.dart' show Voice;
 import 'data/party/watch_party.dart' show WatchParty;
 import 'data/app_settings.dart';
-import 'data/net.dart' show EncryptedDns;
+import 'data/net.dart' show EncryptedDns, resetNetClientPool;
+import 'data/playback/stream_proxy.dart' show StreamProxy;
 import 'data/vpn/proton_vpn_service.dart' show ProtonVpnService;
 import 'data/catalog/tmdb.dart' show MyList;
 import 'data/catalog/tmdb_key.dart' show TmdbKey;
@@ -110,6 +111,8 @@ Future<void> main() async {
   // from here on (package:http, images, WebSockets, the relays) looks names up with it
   // (data/net.dart). Before anything else goes online, so the long-lived clients get it too.
   EncryptedDns.start();
+  ProtonVpnService.registerConnectionPoolResetHook(resetNetClientPool);
+  ProtonVpnService.registerConnectionPoolResetHook(StreamProxy.instance.resetClientPool);
   if (!kIsWeb && Platform.isLinux) {
     unawaited(
       ProtonVpnService.instance.init(allowAutoConnect: true).catchError((Object error, StackTrace stackTrace) {

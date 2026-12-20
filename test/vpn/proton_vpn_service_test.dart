@@ -1463,5 +1463,89 @@ void main() {
       expect(proxy.stopCalls, greaterThanOrEqualTo(1));
       expect(tokenCalls, tokenCallsBeforeDispose);
     });
+
+    test('triggers connection pool reset hooks on connect, server switch, and disconnect', () async {
+      final store = _InMemoryStore();
+      final storage = ProtonStorage(store: store);
+      final prefsStore = _InMemoryPrefsStore();
+      final proxy = _FakeLocalProxy();
+      final fixedNow = DateTime.utc(2026, 4, 1, 12, 0, 0);
+
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(_creds(expiresAt: fixedNow.add(const Duration(hours: 2))));
+
+      final api = ProtonApi(
+        client: MockClient((request) async {
+          if (request.url.path == '/api/vpn/v2/logicals') {
+            return _jsonResponse({
+              'Code': 1000,
+              'LogicalServers': [
+                _logicalServerJson(
+                  id: 'nl-1',
+                  name: 'NL#1',
+                  exitCountry: 'NL',
+                  tier: 2,
+                  score: 1.0,
+                ),
+                _logicalServerJson(
+                  id: 'ch-1',
+                  name: 'CH#1',
+                  exitCountry: 'CH',
+                  tier: 2,
+                  score: 2.0,
+                ),
+              ],
+            });
+          }
+          return _jsonResponse({'Code': 404}, statusCode: 404);
+        }),
+        storage: storage,
+        clock: () => fixedNow,
+      );
+
+      var instanceResetCalls = 0;
+      var staticResetCalls = 0;
+      void staticHook() => staticResetCalls++;
+      ProtonVpnService.registerConnectionPoolResetHook(staticHook);
+      addTearDown(() => ProtonVpnService.unregisterConnectionPoolResetHook(staticHook));
+
+      final service = ProtonVpnService(
+        storage: storage,
+        api: api,
+        proxy: proxy,
+        prefsStore: prefsStore,
+        clock: () => fixedNow,
+        onResetConnectionPools: () => instanceResetCalls++,
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      expect(instanceResetCalls, 0);
+      expect(staticResetCalls, 0);
+
+      // Disconnecting while already disconnected does not churn pools.
+      await service.disconnect();
+      expect(instanceResetCalls, 0);
+      expect(staticResetCalls, 0);
+
+      // Connect resets pools.
+      await service.connect();
+      expect(service.state.isConnected, isTrue);
+      expect(instanceResetCalls, 1);
+      expect(staticResetCalls, 1);
+
+      // Hot-swapping server resets pools.
+      await service.setSelectionMode(ProtonSelectionMode.country, country: 'CH');
+      expect(service.state.activeServer?.id, 'ch-1');
+      expect(instanceResetCalls, 2);
+      expect(staticResetCalls, 2);
+
+      // Disconnect resets pools.
+      await service.disconnect();
+      expect(service.state.isConnected, isFalse);
+      expect(instanceResetCalls, 3);
+      expect(staticResetCalls, 3);
+    });
   });
 }

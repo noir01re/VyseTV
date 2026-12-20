@@ -22,20 +22,53 @@ import 'vpn/proton_vpn_service.dart' show ProtonVpnService;
 /// has no answer for, or when it can't be reached (see [EncryptedDns]). TLS always verifies the
 /// real hostname. Names that spell out their address (sslip.io and nip.io names) go straight to
 /// it when nothing else answers.
-final HttpClient _netHttpClient = HttpClient()
+HttpClient _createNetHttpClient() => HttpClient()
   ..connectionTimeout = const Duration(seconds: 12)
   ..idleTimeout = const Duration(seconds: 10)
   ..maxConnectionsPerHost = 8
   ..findProxy = ProtonVpnProxy.findProxyForClient
   ..connectionFactory = _connect;
 
-final http.Client netClient = IOClient(_netHttpClient);
+class _SwappableClient extends http.BaseClient {
+  _SwappableClient() : _httpClient = _createNetHttpClient() {
+    _ioClient = IOClient(_httpClient);
+  }
+
+  HttpClient _httpClient;
+  late IOClient _ioClient;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) => _ioClient.send(request);
+
+  /// Swaps the underlying [HttpClient]/[IOClient] with a fresh connection pool and gracefully
+  /// closes the previous [HttpClient] (`force: false`) so in-flight requests finish while idle
+  /// sockets are dropped and subsequent requests pick up the current proxy route.
+  void resetPool() {
+    final previous = _httpClient;
+    _httpClient = _createNetHttpClient();
+    _ioClient = IOClient(_httpClient);
+    previous.close(force: false);
+  }
+
+  /// Forcibly closes the underlying [HttpClient] (used before a worker isolate exits so open
+  /// sockets and TLS handles are never orphaned).
+  void forceClose() {
+    _httpClient.close(force: true);
+  }
+}
+
+final _netClient = _SwappableClient();
+
+final http.Client netClient = _netClient;
+
+/// Replaces [netClient]'s underlying [HttpClient] with a fresh connection pool and gracefully
+/// closes the previous client (`force: false`) so subsequent requests keep working without
+/// 'Client is closed'.
+void resetNetClientPool() => _netClient.resetPool();
 
 /// Forcibly closes [netClient]'s underlying [HttpClient] (used before a worker isolate exits so
 /// open sockets and TLS handles are never orphaned).
-void forceCloseNetClient() {
-  _netHttpClient.close(force: true);
-}
+void forceCloseNetClient() => _netClient.forceClose();
 
 /// A fresh client that gets through the same way (for code that closes its clients, like the
 /// account server's live connection).

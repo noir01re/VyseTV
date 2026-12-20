@@ -212,4 +212,37 @@ void main() {
       expect(lookupCalls, 1);
     });
   });
+
+  group('resetNetClientPool', () {
+    test('allows subsequent requests on netClient without Client is closed', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var hits = 0;
+      server.listen((req) async {
+        hits++;
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..write('ok-$hits');
+        await req.response.close();
+      });
+
+      final uri = Uri.parse('http://127.0.0.1:${server.port}/ping');
+
+      final first = await netClient.get(uri);
+      expect(first.statusCode, 200);
+      expect(first.body, 'ok-1');
+
+      resetNetClientPool();
+
+      final second = await netClient.get(uri);
+      expect(second.statusCode, 200);
+      expect(second.body, 'ok-2');
+
+      resetNetClientPool();
+
+      final third = await netClient.get(uri);
+      expect(third.statusCode, 200);
+      expect(third.body, 'ok-3');
+    });
+  });
 }
