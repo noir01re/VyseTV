@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart' show Clipboard, ClipboardData, FilteringTextInputFormatter, LengthLimitingTextInputFormatter, TextInputFormatter;
 import 'package:url_launcher/url_launcher.dart';
@@ -72,6 +73,7 @@ import '../../widgets/voice_search.dart';
 import '../../widgets/page_scrollbar.dart';
 import '../../widgets/section_chrome.dart';
 import '../../widgets/m3.dart';
+import '../../widgets/proton_vpn_panel.dart';
 import '../../widgets/tv.dart';
 import 'avatar_picker.dart';
 import '../../data/profiles/profiles.dart';
@@ -2200,7 +2202,7 @@ class _PlaybackTab extends StatelessWidget {
       _Part('Autoplay order', 'What counts as the best source for the Next episode button', Icons.format_list_numbered_rounded, (context) => const _AutoplayOrder()),
       _Part('Controllers', 'Xbox, PlayStation and other game controllers', Icons.sports_esports_outlined, (context) => const _ControllersSection()),
       if (Torrents.supported) _Part('Torrents', 'The torrent engine and its limits', Icons.swap_vert_rounded, (context) => const _TorrentSection()),
-      _Part('Network', 'Encrypted DNS', Icons.lan_outlined, (context) => const _NetworkSection()),
+      _Part('Network', !kIsWeb && Platform.isLinux && !LinuxTv.isTv ? 'Encrypted DNS & Proton VPN' : 'Encrypted DNS', Icons.lan_outlined, (context) => const _NetworkSection()),
     ],
   );
 }
@@ -2229,7 +2231,7 @@ class _NetworkSection extends StatelessWidget {
     listenable: Listenable.merge([AppSettings.dns, AppSettings.dnsUrl]),
     builder: (context, _) {
       final choice = EncryptedDns.choice;
-      return _Section(
+      final dnsSection = _Section(
         title: 'Network',
         children: [
           _Row(
@@ -2262,6 +2264,14 @@ class _NetworkSection extends StatelessWidget {
               subtitle: EncryptedDns.server?.toString() ?? "No address saved, so your network's DNS is used",
               trailing: _SmallButton(label: 'Change', icon: Icons.edit_outlined, onTap: () => _ask(context)),
             ),
+        ],
+      );
+      if (kIsWeb || !Platform.isLinux || LinuxTv.isTv) return dnsSection;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          dnsSection,
+          const ProtonVpnPanel(),
         ],
       );
     },

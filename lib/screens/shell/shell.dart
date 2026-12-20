@@ -1,7 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -37,6 +38,7 @@ import '../../core/platform/platform_detector.dart' show PlatformDetector;
 import '../../core/platform/tizen_tv.dart' show LinuxTv;
 import '../../widgets/dialogs/update_dialog.dart';
 import '../../widgets/common.dart';
+import '../../widgets/proton_vpn_panel.dart';
 import '../../widgets/tv.dart';
 import '../../widgets/dialogs/p2p_consent.dart';
 import '../../widgets/audiobook_widgets.dart';
@@ -972,6 +974,11 @@ class _SideRailState extends State<SideRail> {
               ),
             ),
             _RailFloating(open: _open),
+            if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: ProtonVpnQuickToggle(onOpenSettings: widget.onProfile),
+              ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),
           ]);
@@ -1042,6 +1049,11 @@ class _SideRailState extends State<SideRail> {
               ),
             ),
             _RailFloating(open: _open),
+            if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: ProtonVpnQuickToggle(onOpenSettings: widget.onProfile),
+              ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),
           ]);
