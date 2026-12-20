@@ -1430,9 +1430,9 @@ void main() {
       expect(logs.any((msg) => msg.contains('bytesBeforeEof=0')), isTrue);
     });
 
-    test('logs non-2xx CONNECT statusLine, redacted headers, and body snippet', () async {
+    test('logs non-2xx CONNECT statusLine and redacted headers without reading body', () async {
       final logs = <String>[];
-      final body = 'Route not found on this proxy node\nLine 2';
+      final releaseUpstream = Completer<void>();
       final upstreamServer = await _bindMockServer((socket) async {
         final reader = _SocketHarness(socket);
         try {
@@ -1443,12 +1443,14 @@ void main() {
               'Content-Type: text/plain\r\n'
               'Proxy-Authorization: secret-should-be-redacted\r\n'
               'Set-Cookie: session=super-secret\r\n'
-              'Content-Length: ${body.length}\r\n'
-              '\r\n'
-              '$body',
+              'Content-Length: 42\r\n'
+              '\r\n',
             ),
           );
           await socket.flush();
+          // Hold open without sending body to verify the proxy does not wait
+          // for a diagnostic body-peek read before responding.
+          await releaseUpstream.future;
           await socket.close();
         } catch (_) {
         } finally {
@@ -1462,7 +1464,10 @@ void main() {
         upstreamConnector: (host, port) =>
             Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
       );
-      addTearDown(proxy.stop);
+      addTearDown(() async {
+        if (!releaseUpstream.isCompleted) releaseUpstream.complete();
+        await proxy.stop();
+      });
       await proxy.start(server: server, credentials: _makeCreds());
 
       final client = await _connectProxy(proxy);
@@ -1472,7 +1477,13 @@ void main() {
         latin1.encode('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n'),
       );
       await client.flush();
-      expect(_statusLine(await reader.readHeaders()), 'HTTP/1.1 404 Not Found');
+      expect(
+        _statusLine(
+          await reader.readHeaders().timeout(const Duration(milliseconds: 500)),
+        ),
+        'HTTP/1.1 404 Not Found',
+      );
+      if (!releaseUpstream.isCompleted) releaseUpstream.complete();
 
       final rejectLog = logs.firstWhere(
         (msg) => msg.contains('Upstream CONNECT rejected with 404'),
@@ -1486,11 +1497,11 @@ void main() {
       expect(rejectLog, contains('Set-Cookie: [REDACTED]'));
       expect(rejectLog, isNot(contains('secret-should-be-redacted')));
       expect(rejectLog, isNot(contains('super-secret')));
-      expect(rejectLog, contains('bodyLen=${body.length}'));
-      expect(rejectLog, contains(r'Route not found on this proxy node\nLine 2'));
+      expect(rejectLog, isNot(contains('bodyLen=')));
+      expect(rejectLog, isNot(contains('body=')));
     });
 
-    test('logs 2xx CONNECT with server, upstream, and authority', () async {
+    test('does not log per-request Upstream CONNECT 200 on 2xx CONNECT', () async {
       final logs = <String>[];
       final upstreamServer = await _bindMockServer((socket) async {
         final reader = _SocketHarness(socket);
@@ -1527,13 +1538,8 @@ void main() {
       );
 
       expect(
-        logs.any(
-          (msg) =>
-              msg.contains('Upstream CONNECT 200 for stream.example:443') &&
-              msg.contains('server=NL-FREE#42') &&
-              msg.contains('upstream=${server.proxyHost}:${server.proxyPort}'),
-        ),
-        isTrue,
+        logs.any((msg) => msg.contains('Upstream CONNECT 200')),
+        isFalse,
       );
     });
 

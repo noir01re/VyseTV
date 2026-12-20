@@ -571,10 +571,6 @@ class ProtonLocalProxy {
         }
 
         if (response.statusCode >= 200 && response.statusCode < 300) {
-          _log(
-            'Upstream CONNECT ${response.statusCode} for ${authority.formatted} '
-            '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort})',
-          );
           headersSent = true;
           client.add(
             latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
@@ -585,22 +581,12 @@ class ProtonLocalProxy {
           return;
         }
 
-        final declaredLength = _parseContentLength(response.headers);
-        final bodyBytes = await upstreamReader.readBodySnippet(
-          maxBytes: declaredLength == null
-              ? _diagBodyMaxBytes
-              : (declaredLength < _diagBodyMaxBytes
-                  ? declaredLength
-                  : _diagBodyMaxBytes),
-          timeout: _diagBodyTimeout,
-        );
         _log(
           'Upstream CONNECT rejected with ${response.statusCode} '
           'for ${authority.formatted} '
           '(server=${server.name} upstream=${server.proxyHost}:${server.proxyPort} '
           'attempt=${attempt + 1} statusLine="${response.statusLine}" '
-          'headers=${_formatHeadersForLog(response.headers)} '
-          '${_formatBodySnippet(bodyBytes)})',
+          'headers=${_formatHeadersForLog(response.headers)})',
         );
         headersSent = true;
         await _sendRawResponseHeaders(
@@ -1139,8 +1125,6 @@ class _HeaderTooLargeException implements Exception {
   const _HeaderTooLargeException();
 }
 
-const int _diagBodyMaxBytes = 512;
-const Duration _diagBodyTimeout = Duration(milliseconds: 1500);
 const int _eofSnippetMaxBytes = 128;
 
 const Set<String> _redactedHeaderNames = <String>{
@@ -1150,16 +1134,6 @@ const Set<String> _redactedHeaderNames = <String>{
   'set-cookie',
   'x-pm-uid',
 };
-
-int? _parseContentLength(List<_HeaderEntry> headers) {
-  for (final header in headers) {
-    if (header.name.toLowerCase() == 'content-length') {
-      final parsed = int.tryParse(header.value.trim());
-      if (parsed != null && parsed >= 0) return parsed;
-    }
-  }
-  return null;
-}
 
 String _formatHeadersForLog(List<_HeaderEntry> headers) {
   if (headers.isEmpty) return '{}';
@@ -1179,11 +1153,6 @@ String _escapeForLog(Uint8List bytes) {
   return decoded
       .replaceAll('\r', r'\r')
       .replaceAll('\n', r'\n');
-}
-
-String _formatBodySnippet(Uint8List bytes) {
-  if (bytes.isEmpty) return 'body=<empty>';
-  return 'bodyLen=${bytes.length} body="${_escapeForLog(bytes)}"';
 }
 
 String _formatEofSnippetSuffix(Uint8List bytes) {
@@ -1626,36 +1595,6 @@ class _BufferedSocketReader {
       return Uint8List(0);
     }
     return _consume(_bufferedLength);
-  }
-
-  /// Reads up to [maxBytes] of body bytes within [timeout], gracefully
-  /// returning any bytes already buffered/received on EOF, timeout, or error.
-  Future<Uint8List> readBodySnippet({
-    required int maxBytes,
-    required Duration timeout,
-  }) async {
-    if (maxBytes <= 0) return Uint8List(0);
-    if (_bufferedLength >= maxBytes) {
-      return _consume(maxBytes);
-    }
-    if (_done || _disposed) {
-      final count = _bufferedLength < maxBytes ? _bufferedLength : maxBytes;
-      return count > 0 ? _consume(count) : Uint8List(0);
-    }
-
-    final deadline = DateTime.now().add(timeout);
-    try {
-      while (_bufferedLength < maxBytes && !_done && !_disposed) {
-        final remaining = deadline.difference(DateTime.now());
-        if (remaining <= Duration.zero) break;
-        await _waitForData().timeout(remaining);
-      }
-    } catch (_) {
-      // Timeout or socket error while reading diagnostic body snippet.
-    }
-
-    final count = _bufferedLength < maxBytes ? _bufferedLength : maxBytes;
-    return count > 0 ? _consume(count) : Uint8List(0);
   }
 
   /// Flushes any buffered bytes to [destination] and forwards all subsequent
