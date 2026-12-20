@@ -25,7 +25,8 @@ import 'vpn/proton_vpn_service.dart' show ProtonVpnService;
 final http.Client netClient = IOClient(
   HttpClient()
     ..connectionTimeout = const Duration(seconds: 12)
-    ..idleTimeout = const Duration(seconds: 20)
+    ..idleTimeout = const Duration(seconds: 10)
+    ..maxConnectionsPerHost = 8
     ..findProxy = ProtonVpnProxy.findProxyForClient
     ..connectionFactory = _connect,
 );
@@ -36,6 +37,8 @@ http.Client resilientClient() => IOClient(resilientHttpClient());
 
 HttpClient resilientHttpClient() => HttpClient()
   ..connectionTimeout = const Duration(seconds: 12)
+  ..idleTimeout = const Duration(seconds: 10)
+  ..maxConnectionsPerHost = 8
   ..findProxy = ProtonVpnProxy.findProxyForClient
   ..connectionFactory = _connect;
 
@@ -46,6 +49,8 @@ class _Resilient extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(context)
     ..connectionTimeout = const Duration(seconds: 12)
+    ..idleTimeout = const Duration(seconds: 10)
+    ..maxConnectionsPerHost = 8
     ..findProxy = ProtonVpnProxy.findProxyForClient
     ..connectionFactory = _connect;
 
@@ -70,6 +75,8 @@ class _Encrypted extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final c = _before?.createHttpClient(context) ?? super.createHttpClient(context);
+    c.idleTimeout = const Duration(seconds: 10);
+    c.maxConnectionsPerHost ??= 8;
     return c..connectionFactory = (uri, proxyHost, proxyPort) => _connectWith(uri, proxyHost, proxyPort, resilient: false, context: context);
   }
 

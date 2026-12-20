@@ -1132,6 +1132,137 @@ void main() {
       await client4.flush();
       expect(_statusLine(await reader4.readHeaders()), 'HTTP/1.1 200 Connection Established');
     });
+
+    test('idle CONNECT tunnel times out and tears down both sockets cleanly', () async {
+      final upstreamDone = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
+          );
+          await socket.flush();
+          // Keep upstream open without sending any bytes.
+          await reader.readAllText().catchError((_) => '');
+        } finally {
+          await reader.dispose();
+          if (!upstreamDone.isCompleted) upstreamDone.complete();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        idleTimeout: const Duration(milliseconds: 120),
+        halfCloseTimeout: const Duration(seconds: 5),
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+
+      client.add(
+        latin1.encode(
+          'CONNECT idle.example:443 HTTP/1.1\r\n'
+          'Host: idle.example:443\r\n'
+          '\r\n',
+        ),
+      );
+      await client.flush();
+
+      expect(
+        _statusLine(await reader.readHeaders()),
+        'HTTP/1.1 200 Connection Established',
+      );
+      expect(proxy.activeConnections, 1);
+
+      // Neither side sends bytes; both sockets must be torn down after idleTimeout.
+      await upstreamDone.future.timeout(const Duration(seconds: 2));
+      await reader.readAllText().timeout(const Duration(seconds: 2));
+
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (proxy.activeConnections != 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(proxy.activeConnections, 0);
+    });
+
+    test('503 burst responses remain bounded and clean up promptly', () async {
+      final releaseTunnel = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
+          );
+          await socket.flush();
+          await releaseTunnel.future;
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        maxActiveConnections: 1,
+        halfCloseTimeout: const Duration(milliseconds: 100),
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(() async {
+        if (!releaseTunnel.isCompleted) releaseTunnel.complete();
+        await proxy.stop();
+      });
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      // Hold the single allowed slot.
+      final holder = await _connectProxy(proxy);
+      final holderReader = _SocketHarness(holder);
+      addTearDown(holderReader.dispose);
+      holder.add(
+        latin1.encode('CONNECT held.example:443 HTTP/1.1\r\nHost: held.example:443\r\n\r\n'),
+      );
+      await holder.flush();
+      expect(
+        _statusLine(await holderReader.readHeaders()),
+        'HTTP/1.1 200 Connection Established',
+      );
+      expect(proxy.activeConnections, 1);
+
+      // Burst of excess clients must receive 503 and close promptly without raising activeConnections.
+      final sw = Stopwatch()..start();
+      final statuses = await Future.wait(
+        List.generate(12, (_) async {
+          final client = await _connectProxy(proxy);
+          final reader = _SocketHarness(client);
+          try {
+            final headers = await reader.readHeaders().timeout(const Duration(seconds: 2));
+            await reader.readAllText().timeout(const Duration(seconds: 2));
+            return _statusLine(headers);
+          } finally {
+            await reader.dispose();
+          }
+        }),
+      );
+      sw.stop();
+
+      expect(statuses, everyElement('HTTP/1.1 503 Service Unavailable'));
+      expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(proxy.activeConnections, 1);
+
+      releaseTunnel.complete();
+      await holder.close();
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (proxy.activeConnections != 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(proxy.activeConnections, 0);
+    });
   });
 }
 

@@ -174,6 +174,7 @@ class ProtonLocalProxy {
     Duration connectTimeout = const Duration(seconds: 15),
     Duration headerTimeout = const Duration(seconds: 15),
     Duration halfCloseTimeout = const Duration(seconds: 3),
+    Duration idleTimeout = const Duration(seconds: 60),
     int maxHeaderBytes = 65536,
     int maxActiveConnections = 128,
     List<String> extraBypassDomains = const <String>[],
@@ -186,6 +187,7 @@ class ProtonLocalProxy {
             ((host, port) => Socket.connect(host, port, timeout: connectTimeout)),
         _headerTimeout = headerTimeout,
         _halfCloseTimeout = halfCloseTimeout,
+        _idleTimeout = idleTimeout,
         _maxHeaderBytes = maxHeaderBytes,
         _maxActiveConnections = maxActiveConnections,
         _extraBypassDomains = List<String>.unmodifiable(extraBypassDomains),
@@ -196,6 +198,7 @@ class ProtonLocalProxy {
   final UpstreamConnector _directConnector;
   final Duration _headerTimeout;
   final Duration _halfCloseTimeout;
+  final Duration _idleTimeout;
   final int _maxHeaderBytes;
   final int _maxActiveConnections;
   final List<String> _extraBypassDomains;
@@ -786,11 +789,24 @@ class ProtonLocalProxy {
   ) async {
     final done = Completer<void>();
     Timer? halfCloseTimer;
+    Timer? idleTimer;
 
     void finish() {
       halfCloseTimer?.cancel();
       halfCloseTimer = null;
+      idleTimer?.cancel();
+      idleTimer = null;
       if (!done.isCompleted) done.complete();
+    }
+
+    void resetIdleTimer() {
+      if (done.isCompleted) return;
+      idleTimer?.cancel();
+      idleTimer = Timer(_idleTimeout, () {
+        _safeDestroy(clientReader.socket);
+        _safeDestroy(remoteReader.socket);
+        finish();
+      });
     }
 
     void scheduleTeardown() {
@@ -804,13 +820,15 @@ class ProtonLocalProxy {
     var clientDone = false;
     var remoteDone = false;
 
+    resetIdleTimer();
+
     Future<void> forward(
       _BufferedSocketReader source,
       Socket destination, {
       required bool isRemoteToClient,
     }) async {
       try {
-        await source.pipeTo(destination);
+        await source.pipeTo(destination, onData: resetIdleTimer);
         await _safeFlush(destination);
         if (isRemoteToClient) {
           remoteDone = true;
@@ -839,6 +857,7 @@ class ProtonLocalProxy {
       await done.future;
     } finally {
       halfCloseTimer?.cancel();
+      idleTimer?.cancel();
       _safeDestroy(clientReader.socket);
       _safeDestroy(remoteReader.socket);
     }
@@ -848,21 +867,10 @@ class ProtonLocalProxy {
     _BufferedSocketReader source,
     Socket destination,
   ) async {
-    Timer? closeTimer;
     try {
       await source.pipeTo(destination);
       await _safeFlush(destination);
-      if (_activeSockets.contains(destination)) {
-        closeTimer = Timer(_halfCloseTimeout, () {
-          if (_activeSockets.contains(destination)) {
-            unawaited(_safeClose(destination));
-            _safeDestroy(destination);
-          }
-        });
-      }
-    } catch (_) {
-      closeTimer?.cancel();
-    }
+    } catch (_) {}
   }
 
   Future<void> _pipeRemoteToClient(
@@ -926,7 +934,7 @@ class ProtonLocalProxy {
           '\r\n',
         ),
       );
-      await socket.flush();
+      await socket.flush().timeout(const Duration(seconds: 1));
     } catch (_) {}
   }
 
@@ -1289,6 +1297,7 @@ class _BufferedSocketReader {
 
   Completer<void>? _dataWaiter;
   Socket? _pipeDestination;
+  void Function()? _pipeOnData;
   Completer<void>? _pipeCompleter;
 
   void _onData(Uint8List chunk) {
@@ -1297,6 +1306,7 @@ class _BufferedSocketReader {
     final destination = _pipeDestination;
     if (destination != null) {
       _pause();
+      _pipeOnData?.call();
       unawaited(_forwardChunk(destination, chunk));
       return;
     }
@@ -1313,6 +1323,7 @@ class _BufferedSocketReader {
     } catch (error, stackTrace) {
       if (_pipeDestination == destination) {
         _pipeDestination = null;
+        _pipeOnData = null;
         _failPipe(error, stackTrace);
         _cancelSubscription();
       }
@@ -1395,9 +1406,10 @@ class _BufferedSocketReader {
 
   /// Flushes any buffered bytes to [destination] and forwards all subsequent
   /// socket chunks until the socket closes or errors.
-  Future<void> pipeTo(Socket destination) async {
+  Future<void> pipeTo(Socket destination, {void Function()? onData}) async {
     if (_bufferedLength > 0) {
       final leftover = _consume(_bufferedLength);
+      onData?.call();
       destination.add(leftover);
       await destination.flush();
     }
@@ -1416,6 +1428,7 @@ class _BufferedSocketReader {
 
     final completer = Completer<void>();
     _pipeDestination = destination;
+    _pipeOnData = onData;
     _pipeCompleter = completer;
     _resume();
     await completer.future;
@@ -1426,6 +1439,7 @@ class _BufferedSocketReader {
     _disposed = true;
     _done = true;
     _pipeDestination = null;
+    _pipeOnData = null;
     _completeWaiter();
     _completePipe();
     _cancelSubscription();
@@ -1507,6 +1521,7 @@ class _BufferedSocketReader {
     if (pipe != null && !pipe.isCompleted) {
       _pipeCompleter = null;
       _pipeDestination = null;
+      _pipeOnData = null;
       pipe.complete();
     }
   }
@@ -1516,6 +1531,7 @@ class _BufferedSocketReader {
     if (pipe != null && !pipe.isCompleted) {
       _pipeCompleter = null;
       _pipeDestination = null;
+      _pipeOnData = null;
       pipe.completeError(error, stackTrace);
     }
   }
