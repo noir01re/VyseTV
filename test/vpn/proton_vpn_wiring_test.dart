@@ -1,0 +1,163 @@
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vyse_tv/data/net.dart';
+import 'package:vyse_tv/mpv/player/player_native.dart';
+
+class _FallbackOverrides extends HttpOverrides {
+  @override
+  String findProxyFromEnvironment(Uri url, Map<String, String>? environment) =>
+      'PROXY 10.0.0.99:3128';
+}
+
+void main() {
+  tearDown(ProtonVpnProxy.resetAdopted);
+
+  group('ProtonVpnProxy', () {
+    test('routes external hosts through active proxy', () {
+      ProtonVpnProxy.adopt('127.0.0.1:41234');
+
+      expect(
+        ProtonVpnProxy.findProxyForUri(Uri.parse('https://example.com/path')),
+        'PROXY 127.0.0.1:41234',
+      );
+      expect(
+        ProtonVpnProxy.findProxyForClient(Uri.parse('http://cdn.movies.org/a')),
+        'PROXY 127.0.0.1:41234',
+      );
+    });
+
+    test('bypasses loopback, RFC1918, local domains, and Proton API domains', () {
+      ProtonVpnProxy.adopt('127.0.0.1:41234');
+
+      final bypassed = [
+        'http://127.0.0.1:8080/key/hls/master.m3u8',
+        'http://localhost:32400/library',
+        'http://192.168.1.50/video.mp4',
+        'http://10.0.0.5/stream',
+        'http://172.16.4.2/stream',
+        'http://nas.local:8096/Items',
+        'https://account.proton.me/api/auth',
+        'https://vpn-api.proton.me/vpn/v1/logicals',
+        'https://api.protonvpn.ch/vpn/location',
+      ];
+
+      for (final raw in bypassed) {
+        expect(
+          ProtonVpnProxy.findProxyForUri(Uri.parse(raw)),
+          'DIRECT',
+          reason: 'Expected DIRECT for $raw',
+        );
+      }
+    });
+
+    test('falls back to previous HttpOverrides or DIRECT when inactive', () {
+      ProtonVpnProxy.adopt(null);
+
+      expect(
+        ProtonVpnProxy.findProxyForUri(
+          Uri.parse('https://example.com'),
+          environment: const {},
+        ),
+        'DIRECT',
+      );
+      expect(
+        ProtonVpnProxy.findProxyForUri(
+          Uri.parse('https://example.com'),
+          environment: const {},
+          fallback: _FallbackOverrides(),
+        ),
+        'PROXY 10.0.0.99:3128',
+      );
+    });
+
+    test('carry and adopt propagate active host:port across isolates', () async {
+      ProtonVpnProxy.adopt('127.0.0.1:45555');
+      final carried = ProtonVpnProxy.carry();
+      expect(carried, '127.0.0.1:45555');
+
+      final result = await Isolate.run(() {
+        ProtonVpnProxy.adopt(carried);
+        return (
+          external: ProtonVpnProxy.findProxyForUri(
+            Uri.parse('https://example.com'),
+          ),
+          local: ProtonVpnProxy.findProxyForUri(
+            Uri.parse('http://127.0.0.1:9000/hls/index.m3u8'),
+          ),
+        );
+      });
+
+      expect(result.external, 'PROXY 127.0.0.1:45555');
+      expect(result.local, 'DIRECT');
+
+      ProtonVpnProxy.adopt('');
+      expect(ProtonVpnProxy.activeHostPort, isNull);
+    });
+  });
+
+  group('PlayerNative.resolveMpvHttpProxy', () {
+    const endpoint = 'http://127.0.0.1:41234';
+
+    test('uses active endpoint for external HTTP/HTTPS media', () {
+      expect(
+        PlayerNative.resolveMpvHttpProxy(
+          activeEndpoint: endpoint,
+          mediaUri: 'https://cdn.example.com/movie.mkv',
+        ),
+        endpoint,
+      );
+      expect(
+        PlayerNative.resolveMpvHttpProxy(
+          activeEndpoint: endpoint,
+          mediaUri: 'http://stream.example.org/live.m3u8',
+        ),
+        endpoint,
+      );
+      expect(
+        PlayerNative.resolveMpvHttpProxy(
+          activeEndpoint: endpoint,
+          mediaUri: null,
+        ),
+        endpoint,
+      );
+    });
+
+    test('returns empty string for StreamProxy, bypass hosts, local files, or inactive VPN', () {
+      final directUris = [
+        'http://127.0.0.1:8080/abc/hls/master.m3u8',
+        'http://localhost:8080/stream.mp4',
+        'http://192.168.1.25:32400/video.mkv',
+        'http://media.local/video.mkv',
+        'file:///home/user/video.mp4',
+      ];
+
+      for (final uri in directUris) {
+        expect(
+          PlayerNative.resolveMpvHttpProxy(
+            activeEndpoint: endpoint,
+            mediaUri: uri,
+          ),
+          '',
+          reason: 'Expected empty http-proxy for $uri',
+        );
+      }
+
+      expect(
+        PlayerNative.resolveMpvHttpProxy(
+          activeEndpoint: null,
+          mediaUri: 'https://cdn.example.com/movie.mkv',
+        ),
+        '',
+      );
+      expect(
+        PlayerNative.resolveMpvHttpProxy(
+          activeEndpoint: '',
+          mediaUri: 'https://cdn.example.com/movie.mkv',
+        ),
+        '',
+      );
+    });
+  });
+}

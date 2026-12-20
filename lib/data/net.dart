@@ -11,6 +11,8 @@ import 'package:http/io_client.dart';
 
 import '../core/platform/platform_detector.dart' show PlatformDetector;
 import 'app_settings.dart';
+import 'vpn/proton_proxy.dart' show ProtonBypassRules;
+import 'vpn/proton_vpn_service.dart' show ProtonVpnService;
 
 /// HTTP client for hosts the local network may block. With Encrypted DNS off (Settings >
 /// Playback > Network) it uses the system resolver first; when that answers with a sinkhole
@@ -24,6 +26,7 @@ final http.Client netClient = IOClient(
   HttpClient()
     ..connectionTimeout = const Duration(seconds: 12)
     ..idleTimeout = const Duration(seconds: 20)
+    ..findProxy = ProtonVpnProxy.findProxyForClient
     ..connectionFactory = _connect,
 );
 
@@ -33,6 +36,7 @@ http.Client resilientClient() => IOClient(resilientHttpClient());
 
 HttpClient resilientHttpClient() => HttpClient()
   ..connectionTimeout = const Duration(seconds: 12)
+  ..findProxy = ProtonVpnProxy.findProxyForClient
   ..connectionFactory = _connect;
 
 /// Runs [body] with every HttpClient it makes (WebSockets included) getting through this way.
@@ -42,13 +46,21 @@ class _Resilient extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(context)
     ..connectionTimeout = const Duration(seconds: 12)
+    ..findProxy = ProtonVpnProxy.findProxyForClient
     ..connectionFactory = _connect;
+
+  @override
+  String findProxyFromEnvironment(Uri url, Map<String, String>? environment) =>
+      ProtonVpnProxy.findProxyForUri(url, environment: environment, fallback: _plainOverrides);
 }
 
 class _Plain extends HttpOverrides {}
 
-/// Every other HttpClient made while Encrypted DNS is on (package:http, images, WebSockets,
-/// the relays' upstream clients): installed as [HttpOverrides.global] by [EncryptedDns.start].
+final _plainOverrides = _Plain();
+
+/// Every other HttpClient made while Encrypted DNS or Proton VPN is on (package:http, images,
+/// WebSockets, the relays' upstream clients): installed as [HttpOverrides.global] by
+/// [EncryptedDns.start].
 class _Encrypted extends HttpOverrides {
   _Encrypted(this._before);
 
@@ -63,7 +75,54 @@ class _Encrypted extends HttpOverrides {
 
   @override
   String findProxyFromEnvironment(Uri url, Map<String, String>? environment) =>
-      _before?.findProxyFromEnvironment(url, environment) ?? super.findProxyFromEnvironment(url, environment);
+      ProtonVpnProxy.findProxyForUri(url, environment: environment, fallback: _before ?? _plainOverrides);
+}
+
+/// Bridges [ProtonVpnService] proxy routing into `dart:io` HTTP clients and JS plugin isolates.
+abstract final class ProtonVpnProxy {
+  static bool _adopted = false;
+  static String? _adoptedHostPort;
+
+  /// Active local proxy `127.0.0.1:<port>` for this isolate, or `null` when disconnected.
+  static String? get activeHostPort {
+    if (_adopted) return _adoptedHostPort;
+    return ProtonVpnService.instance.activeHostPort;
+  }
+
+  /// Captures the active proxy host:port in the main isolate to pass to a worker isolate.
+  static String? carry() => activeHostPort;
+
+  /// Installs the proxy host:port carried from the main isolate.
+  static void adopt(String? carried) {
+    _adopted = true;
+    final trimmed = carried?.trim();
+    _adoptedHostPort = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  /// Clears any isolate-adopted override (for tests).
+  @visibleForTesting
+  static void resetAdopted() {
+    _adopted = false;
+    _adoptedHostPort = null;
+  }
+
+  /// Proxy lookup for `HttpClient.findProxy`.
+  static String findProxyForClient(Uri url) => findProxyForUri(url);
+
+  /// Resolves the `dart:io` proxy directive for [url].
+  static String findProxyForUri(
+    Uri url, {
+    Map<String, String>? environment,
+    HttpOverrides? fallback,
+    String? hostPortOverride,
+  }) {
+    final hostPort = hostPortOverride ?? activeHostPort;
+    if (hostPort != null && hostPort.isNotEmpty) {
+      if (ProtonBypassRules.shouldBypass(url.host)) return 'DIRECT';
+      return 'PROXY $hostPort';
+    }
+    return (fallback ?? _plainOverrides).findProxyFromEnvironment(url, environment);
+  }
 }
 
 typedef SystemLookup = Future<List<InternetAddress>> Function(String host, {InternetAddressType type});
@@ -248,11 +307,17 @@ abstract final class EncryptedDns {
     _apply();
     AppSettings.dns.addListener(_apply);
     AppSettings.dnsUrl.addListener(_apply);
+    ProtonVpnService.instance.addListener(_updateOverrides);
   }
 
   static void _apply() {
     forget();
-    if (on) {
+    _updateOverrides();
+  }
+
+  static void _updateOverrides() {
+    final needed = on || (ProtonVpnProxy.activeHostPort?.isNotEmpty ?? false);
+    if (needed) {
       if (_installed == null) HttpOverrides.global = _installed = _Encrypted(_before);
     } else if (_installed != null) {
       HttpOverrides.global = _before;

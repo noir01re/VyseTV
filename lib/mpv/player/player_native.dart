@@ -5,6 +5,8 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
 import 'package:flutter/services.dart';
 
+import '../../data/vpn/proton_proxy.dart' show ProtonBypassRules;
+import '../../data/vpn/proton_vpn_service.dart' show ProtonVpnService;
 import '../support/audio_channel_limit.dart';
 import '../support/player_settings.dart';
 import '../support/app_logger.dart';
@@ -246,6 +248,51 @@ class PlayerNative extends PlayerBase {
           ? 'videotoolbox'
           : 'auto';
 
+  /// Resolves the `libmpv` `http-proxy` value for [mediaUri] given the VPN's
+  /// [activeEndpoint] (`http://127.0.0.1:<port>`). Non-HTTP(S) URIs and hosts
+  /// matched by [ProtonBypassRules.shouldBypass] (including VyseTV's local HLS
+  /// `StreamProxy` on `127.0.0.1`) always bypass the proxy.
+  @visibleForTesting
+  static String resolveMpvHttpProxy({
+    required String? activeEndpoint,
+    required String? mediaUri,
+  }) {
+    if (activeEndpoint == null || activeEndpoint.isEmpty) return '';
+    if (mediaUri == null || mediaUri.isEmpty) return activeEndpoint;
+    final uri = Uri.tryParse(mediaUri);
+    if (uri == null) return '';
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return '';
+    if (ProtonBypassRules.shouldBypass(uri.host)) return '';
+    return activeEndpoint;
+  }
+
+  String? _currentMediaUri;
+  String? _lastAppliedHttpProxy;
+  bool _vpnListenerAttached = false;
+
+  void _onVpnChanged() {
+    if (_nativeCoreUnavailable || !initialized) return;
+    unawaited(_applyHttpProxy());
+  }
+
+  Future<void> _applyHttpProxy({String? mediaUri, bool direct = false}) async {
+    if (_nativeCoreUnavailable) return;
+    if (!direct && !initialized) return;
+    final target = resolveMpvHttpProxy(
+      activeEndpoint: ProtonVpnService.instance.activeEndpoint,
+      mediaUri: mediaUri ?? _currentMediaUri,
+    );
+    if (target == (_lastAppliedHttpProxy ?? '')) return;
+    _lastAppliedHttpProxy = target;
+    try {
+      await invoke('setProperty', {'name': 'http-proxy', 'value': target});
+    } catch (e) {
+      if (_lastAppliedHttpProxy == target) _lastAppliedHttpProxy = null;
+      appLogger.w('$logPrefix: failed to set http-proxy', error: e);
+    }
+  }
+
   Future<void>? _initFuture;
   Future<void> _audioStateTail = Future<void>.value();
   String _requestedLogLevel = 'warn';
@@ -343,6 +390,15 @@ class PlayerNative extends PlayerBase {
         // is). mpv's own default is 130 too; said here so no build's default can stop it at
         // 100. Direct invoke, as above.
         await invoke('setProperty', {'name': 'volume-max', 'value': maxVolume.round().toString()});
+      }
+
+      // Direct invoke: setProperty() would await _ensureInitialized and deadlock.
+      if (Platform.isLinux) {
+        await _applyHttpProxy(direct: true);
+        if (!_vpnListenerAttached) {
+          ProtonVpnService.instance.addListener(_onVpnChanged);
+          _vpnListenerAttached = true;
+        }
       }
 
       if (_nativeCoreUnavailable) throw StateError('Player was disposed during initialization');
@@ -550,6 +606,11 @@ class PlayerNative extends PlayerBase {
     // downloads). The immediate `loadfile replace` consumes the fd, so no
     // claim tracking is needed here (unlike setNext).
     final (uri, _) = await _toPlayableUri(media.uri);
+    final previousMediaUri = _currentMediaUri;
+    _currentMediaUri = uri;
+    if (Platform.isLinux) {
+      await _applyHttpProxy(mediaUri: uri);
+    }
 
     final loadfileArgs = ['loadfile', uri, 'replace'];
     final loadfileOptions = <String>[
@@ -595,7 +656,10 @@ class PlayerNative extends PlayerBase {
     // The core can be torn down while the awaits above were suspended; the
     // `command` path makes the same re-check before dispatching.
     if (_nativeCoreUnavailable) return null;
-    final loadfileReply = await invoke<Map>('command', {'args': loadfileArgs});
+    final loadfileReply = await invoke<Map>('command', {'args': loadfileArgs}).catchError((Object e) {
+      _currentMediaUri = previousMediaUri;
+      throw e;
+    });
     if (audioOnly) _prefetchHeaders = media.headers ?? const {};
     final playlistEntryId = loadfileReply?['playlistEntryId'];
     return playlistEntryId is int ? playlistEntryId : null;
@@ -842,6 +906,10 @@ class PlayerNative extends PlayerBase {
   }
 
   Future<void> _disposeNative({required bool preserveDisplayMode}) async {
+    if (_vpnListenerAttached) {
+      ProtonVpnService.instance.removeListener(_onVpnChanged);
+      _vpnListenerAttached = false;
+    }
     if (disposed) return;
     // Settle an armed-but-unconsumed content fd before the base teardown
     // disables invoke() — the playlist is torn down without mpv ever opening

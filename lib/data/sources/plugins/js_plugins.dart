@@ -1269,10 +1269,12 @@ Future<List<FoundStream>> runPlugin(String code, Map<String, Object?> query, {St
       final script = await _withRuntime(code);
       // (decided here: the engine's isolate doesn't know it is on a TV)
       final memory = _memoryHere;
-      // (and Encrypted DNS, which the engine's isolate can't read from the settings)
+      // (and Encrypted DNS / Proton VPN proxy, which the engine's isolate can't read from the main isolate)
       final dns = EncryptedDns.carry();
+      final vpnProxy = ProtonVpnProxy.carry();
       res = await _Engines.run(() => Isolate.run(() {
         EncryptedDns.adopt(dns);
+        ProtonVpnProxy.adopt(vpnProxy);
         return _execute(script, query, helpers, memoryLimit: memory);
       }), _runTimeout + const Duration(seconds: 5));
     } on TimeoutException {
@@ -1316,9 +1318,11 @@ Future<Object?> callPlugin(String code, String entry, Map<String, Object?> args,
     final script = bare ? code : await _withRuntime(code);
     final memory = _memoryHere;
     final dns = EncryptedDns.carry();
+    final vpnProxy = ProtonVpnProxy.carry();
     try {
       res = await _Engines.run(() => Isolate.run(() {
         EncryptedDns.adopt(dns);
+        ProtonVpnProxy.adopt(vpnProxy);
         return _execute(script, args, helpers, entry: entry, memoryLimit: memory);
       }), _runTimeout + const Duration(seconds: 5));
     } on TimeoutException {
