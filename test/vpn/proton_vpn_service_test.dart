@@ -1570,4 +1570,229 @@ void main() {
       expect(proxy.stopReasons, <String?>['disconnect', 'logout', 'dispose']);
     });
   });
+
+  group('ProtonVpnService changeServerToDifferentCountry', () {
+    ProtonApi apiWithServers(
+      ProtonStorage storage,
+      List<Map<String, dynamic>> servers,
+    ) =>
+        ProtonApi(
+          client: MockClient((request) async {
+            if (request.url.path == '/api/vpn/v2/logicals') {
+              return _jsonResponse({
+                'Code': 1000,
+                'LogicalServers': servers,
+              });
+            }
+            if (request.url.path == '/api/auth/v4') {
+              return _jsonResponse({'Code': 1000});
+            }
+            return _jsonResponse({'Code': 404}, statusCode: 404);
+          }),
+          storage: storage,
+          clock: () => fixedNow,
+        );
+
+    test('hot-swaps to fastest server in a different country and keeps fastest mode', () async {
+      final storage = ProtonStorage(store: _InMemoryStore());
+      final prefsStore = _InMemoryPrefsStore();
+      final proxy = _FakeLocalProxy();
+
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(
+        _creds(expiresAt: fixedNow.add(const Duration(hours: 2))),
+      );
+
+      final api = apiWithServers(storage, [
+        _logicalServerJson(id: 'us-1', name: 'US#1', exitCountry: 'US', tier: 2, score: 0.5),
+        _logicalServerJson(id: 'nl-slow', name: 'NL#2', exitCountry: 'NL', tier: 2, score: 1.8),
+        _logicalServerJson(id: 'nl-fast', name: 'NL#1', exitCountry: 'NL', tier: 2, score: 1.0),
+        _logicalServerJson(id: 'ca-1', name: 'CA#1', exitCountry: 'CA', tier: 2, score: 2.0),
+      ]);
+
+      final service = ProtonVpnService(
+        storage: storage,
+        api: api,
+        proxy: proxy,
+        prefsStore: prefsStore,
+        clock: () => fixedNow,
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      await service.connect();
+      expect(service.state.activeServer?.id, 'us-1');
+      expect(proxy.startCalls, 1);
+      expect(proxy.stopCalls, 0);
+
+      final switched = await service.changeServerToDifferentCountry();
+      expect(switched, isTrue);
+      expect(service.state.activeServer?.id, 'nl-fast');
+      expect(service.state.preferences.mode, ProtonSelectionMode.fastest);
+      expect(proxy.startCalls, 1);
+      expect(proxy.stopCalls, 0);
+      expect(proxy.updateUpstreamCalls, 1);
+    });
+
+    test('cycles through all distinct countries and wraps cleanly without repeating current', () async {
+      final storage = ProtonStorage(store: _InMemoryStore());
+      final prefsStore = _InMemoryPrefsStore();
+      final proxy = _FakeLocalProxy();
+
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(
+        _creds(expiresAt: fixedNow.add(const Duration(hours: 2))),
+      );
+
+      final api = apiWithServers(storage, [
+        _logicalServerJson(id: 'us-1', name: 'US#1', exitCountry: 'US', tier: 2, score: 0.5),
+        _logicalServerJson(id: 'nl-1', name: 'NL#1', exitCountry: 'NL', tier: 2, score: 1.0),
+        _logicalServerJson(id: 'ca-1', name: 'CA#1', exitCountry: 'CA', tier: 2, score: 1.5),
+      ]);
+
+      final service = ProtonVpnService(
+        storage: storage,
+        api: api,
+        proxy: proxy,
+        prefsStore: prefsStore,
+        clock: () => fixedNow,
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      await service.connect();
+      expect(service.state.activeServer?.exitCountry, 'US');
+
+      expect(await service.changeServerToDifferentCountry(), isTrue);
+      expect(service.state.activeServer?.exitCountry, 'NL');
+
+      expect(await service.changeServerToDifferentCountry(), isTrue);
+      expect(service.state.activeServer?.exitCountry, 'CA');
+
+      // All 3 visited: wraps around and picks fastest country != CA (which is US).
+      expect(await service.changeServerToDifferentCountry(), isTrue);
+      expect(service.state.activeServer?.exitCountry, 'US');
+
+      expect(await service.changeServerToDifferentCountry(), isTrue);
+      expect(service.state.activeServer?.exitCountry, 'NL');
+    });
+
+    test('returns false when only one online country is available', () async {
+      final storage = ProtonStorage(store: _InMemoryStore());
+      final prefsStore = _InMemoryPrefsStore();
+      final proxy = _FakeLocalProxy();
+
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(
+        _creds(expiresAt: fixedNow.add(const Duration(hours: 2))),
+      );
+
+      final api = apiWithServers(storage, [
+        _logicalServerJson(id: 'us-1', name: 'US#1', exitCountry: 'US', tier: 2, score: 0.5),
+        _logicalServerJson(id: 'us-2', name: 'US#2', exitCountry: 'US', tier: 2, score: 1.0),
+        _logicalServerJson(id: 'nl-off', name: 'NL#1', exitCountry: 'NL', tier: 2, score: 0.1, status: 0),
+      ]);
+
+      final service = ProtonVpnService(
+        storage: storage,
+        api: api,
+        proxy: proxy,
+        prefsStore: prefsStore,
+        clock: () => fixedNow,
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      await service.connect();
+      expect(service.state.activeServer?.id, 'us-1');
+
+      final switched = await service.changeServerToDifferentCountry();
+      expect(switched, isFalse);
+      expect(service.state.activeServer?.id, 'us-1');
+      expect(proxy.startCalls, 1);
+      expect(proxy.stopCalls, 0);
+      expect(proxy.updateUpstreamCalls, 0);
+    });
+
+    test('clears override and visited set when leaving fastest mode or logging out', () async {
+      final storage = ProtonStorage(store: _InMemoryStore());
+      final prefsStore = _InMemoryPrefsStore();
+      final proxy = _FakeLocalProxy();
+
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(
+        _creds(expiresAt: fixedNow.add(const Duration(hours: 2))),
+      );
+
+      final api = apiWithServers(storage, [
+        _logicalServerJson(id: 'us-1', name: 'US#1', exitCountry: 'US', tier: 2, score: 0.5),
+        _logicalServerJson(id: 'nl-1', name: 'NL#1', exitCountry: 'NL', tier: 2, score: 1.0),
+        _logicalServerJson(id: 'ca-1', name: 'CA#1', exitCountry: 'CA', tier: 2, score: 1.5),
+      ]);
+
+      final service = ProtonVpnService(
+        storage: storage,
+        api: api,
+        proxy: proxy,
+        prefsStore: prefsStore,
+        clock: () => fixedNow,
+      );
+      addTearDown(service.dispose);
+
+      await service.init();
+      await service.connect();
+      expect(service.state.activeServer?.exitCountry, 'US');
+
+      await service.changeServerToDifferentCountry();
+      expect(service.state.activeServer?.exitCountry, 'NL');
+
+      // Reconnecting while still in fastest mode respects the override (NL).
+      await service.disconnect();
+      await service.connect();
+      expect(service.state.activeServer?.exitCountry, 'NL');
+
+      // Leaving fastest mode clears override & visited set.
+      await service.setSelectionMode(ProtonSelectionMode.country, country: 'CA');
+      expect(service.state.activeServer?.exitCountry, 'CA');
+
+      await service.setSelectionMode(ProtonSelectionMode.fastest);
+      expect(service.state.activeServer?.exitCountry, 'US');
+
+      // Hop to NL, then logout: re-login + connect starts fresh at US.
+      await service.changeServerToDifferentCountry();
+      expect(service.state.activeServer?.exitCountry, 'NL');
+
+      await service.logout();
+      await storage.writeSession(_sampleSession());
+      await storage.writeUserVpn(_userVpn(maxTier: 2));
+      await storage.writeProxyCredentials(
+        _creds(expiresAt: fixedNow.add(const Duration(hours: 2))),
+      );
+      await service.init();
+      await service.connect();
+      expect(service.state.activeServer?.exitCountry, 'US');
+    });
+
+    test('selectBestServer honors preferredCountry in fastest mode with global fallback', () {
+      final servers = [
+        _server(id: 'us-1', name: 'US#1', exitCountry: 'US', score: 0.5),
+        _server(id: 'nl-1', name: 'NL#1', exitCountry: 'NL', score: 1.5),
+        _server(id: 'de-off', name: 'DE#1', exitCountry: 'DE', score: 0.1, status: 0),
+      ];
+      const prefs = ProtonVpnPreferences(mode: ProtonSelectionMode.fastest);
+
+      expect(
+        ProtonVpnService.selectBestServer(servers, prefs, preferredCountry: 'nl')?.id,
+        'nl-1',
+      );
+      expect(
+        ProtonVpnService.selectBestServer(servers, prefs, preferredCountry: 'DE')?.id,
+        'us-1',
+      );
+    });
+  });
 }

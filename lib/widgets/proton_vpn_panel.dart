@@ -22,6 +22,7 @@ class ProtonVpnPanel extends StatefulWidget {
 
 class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
   bool _loadingServers = false;
+  bool _switchingServer = false;
   String? _serverError;
 
   ProtonVpnService get _vpn => widget.service ?? ProtonVpnService.instance;
@@ -48,6 +49,25 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
     } finally {
       if (mounted) {
         setState(() => _loadingServers = false);
+      }
+    }
+  }
+
+  Future<void> _changeServer() async {
+    if (_switchingServer) return;
+    setState(() {
+      _switchingServer = true;
+      _serverError = null;
+    });
+    try {
+      await _vpn.changeServerToDifferentCountry();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _serverError = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _switchingServer = false);
       }
     }
   }
@@ -269,6 +289,17 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
         }(),
     };
 
+    final onlineCountries = {
+      for (final s in servers)
+        if (s.isOnline && s.exitCountry.trim().isNotEmpty)
+          s.exitCountry.trim().toUpperCase(),
+    };
+    final canChangeServer = state.isConnected &&
+        !state.isConnecting &&
+        !_switchingServer &&
+        !_loadingServers &&
+        (servers.isEmpty || onlineCountries.length > 1);
+
     return _PanelRow(
       title: 'Server',
       subtitle: summary,
@@ -316,6 +347,38 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
                 ),
             ],
           ),
+          if (prefs.mode == ProtonSelectionMode.fastest) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Tooltip(
+                  message: 'Switch to the fastest server in a different country',
+                  child: OutlinedButton.icon(
+                    onPressed: canChangeServer ? _changeServer : null,
+                    icon: _switchingServer
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.swap_horiz_rounded, size: 16),
+                    label: const Text('Change server'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: VyseColors.text,
+                      side: BorderSide(color: VyseColors.stroke),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'Switch to the fastest server in a different country',
+                    style: TextStyle(fontSize: 12.5, color: VyseColors.textFaint),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (prefs.mode == ProtonSelectionMode.country) ...[
             const SizedBox(height: 12),
             if (countries.isEmpty)

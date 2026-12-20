@@ -296,6 +296,8 @@ class ProtonVpnService extends ChangeNotifier {
   ProtonVpnState _state = const ProtonVpnState();
   ProtonProxyCredentials? _cachedCredentials;
   DateTime? _serversFetchedAt;
+  final Set<String> _visitedFastestCountries = <String>{};
+  String? _fastestCountryOverride;
   Timer? _refreshTimer;
   Future<void>? _connectInFlight;
   Future<ProtonProxyCredentials?>? _credsRefreshInFlight;
@@ -401,6 +403,7 @@ class ProtonVpnService extends ChangeNotifier {
     } finally {
       _cachedCredentials = null;
       _serversFetchedAt = null;
+      _clearFastestOverride();
       final nextPrefs = _state.preferences.copyWith(enabled: false);
       await nextPrefs.save(_prefsStore);
       if (!_disposed) {
@@ -414,26 +417,27 @@ class ProtonVpnService extends ChangeNotifier {
     }
   }
 
+  static int _compareServers(ProtonLogicalServer a, ProtonLogicalServer b) {
+    final scoreCmp = a.score.compareTo(b.score);
+    if (scoreCmp != 0) return scoreCmp;
+    final loadCmp = a.load.compareTo(b.load);
+    if (loadCmp != 0) return loadCmp;
+    return a.name.compareTo(b.name);
+  }
+
   static ProtonLogicalServer? selectBestServer(
     List<ProtonLogicalServer> servers,
-    ProtonVpnPreferences prefs,
-  ) {
+    ProtonVpnPreferences prefs, {
+    String? preferredCountry,
+  }) {
     final online = servers.where((s) => s.isOnline).toList();
     if (online.isEmpty) return null;
-
-    int compareServers(ProtonLogicalServer a, ProtonLogicalServer b) {
-      final scoreCmp = a.score.compareTo(b.score);
-      if (scoreCmp != 0) return scoreCmp;
-      final loadCmp = a.load.compareTo(b.load);
-      if (loadCmp != 0) return loadCmp;
-      return a.name.compareTo(b.name);
-    }
 
     ProtonLogicalServer bestIn(List<ProtonLogicalServer> candidates) {
       var best = candidates.first;
       for (var i = 1; i < candidates.length; i++) {
         final candidate = candidates[i];
-        if (compareServers(candidate, best) < 0) {
+        if (_compareServers(candidate, best) < 0) {
           best = candidate;
         }
       }
@@ -462,8 +466,98 @@ class ProtonVpnService extends ChangeNotifier {
       case ProtonSelectionMode.country:
         return bestForCountry(prefs.country) ?? bestIn(online);
       case ProtonSelectionMode.fastest:
-        return bestIn(online);
+        return bestForCountry(preferredCountry) ?? bestIn(online);
     }
+  }
+
+  void _clearFastestOverride() {
+    _visitedFastestCountries.clear();
+    _fastestCountryOverride = null;
+  }
+
+  /// Cycles Fastest mode to the fastest online server in a different country.
+  ///
+  /// Returns `true` when another country was selected, or `false` when no
+  /// alternative country is available (without disrupting the active proxy).
+  Future<bool> changeServerToDifferentCountry() async {
+    final myEpoch = _epoch;
+    final servers = await refreshServers();
+    if (_isStale(myEpoch)) return false;
+
+    final online = servers.where((s) => s.isOnline).toList();
+    if (online.isEmpty) return false;
+
+    final bestByCountry = <String, ProtonLogicalServer>{};
+    for (final server in online) {
+      final code = server.exitCountry.trim().toUpperCase();
+      if (code.isEmpty) continue;
+      final existing = bestByCountry[code];
+      if (existing == null || _compareServers(server, existing) < 0) {
+        bestByCountry[code] = server;
+      }
+    }
+
+    if (bestByCountry.length <= 1) return false;
+
+    final rawCurrent =
+        _state.activeServer?.exitCountry ?? _fastestCountryOverride;
+    final normalizedCurrent = rawCurrent?.trim().toUpperCase();
+    final currentCountry = (normalizedCurrent != null && normalizedCurrent.isNotEmpty)
+        ? normalizedCurrent
+        : null;
+
+    if (currentCountry != null) {
+      _visitedFastestCountries.add(currentCountry);
+    }
+
+    final sortedCountries = bestByCountry.keys.toList()
+      ..sort((a, b) => _compareServers(bestByCountry[a]!, bestByCountry[b]!));
+
+    String? nextCountry;
+    for (final country in sortedCountries) {
+      if (country != currentCountry &&
+          !_visitedFastestCountries.contains(country)) {
+        nextCountry = country;
+        break;
+      }
+    }
+
+    if (nextCountry == null) {
+      _visitedFastestCountries.clear();
+      if (currentCountry != null) {
+        _visitedFastestCountries.add(currentCountry);
+      }
+      for (final country in sortedCountries) {
+        if (country != currentCountry) {
+          nextCountry = country;
+          break;
+        }
+      }
+    }
+
+    if (nextCountry == null) return false;
+
+    _visitedFastestCountries.add(nextCountry);
+    _fastestCountryOverride = nextCountry;
+
+    if (_state.preferences.mode != ProtonSelectionMode.fastest) {
+      final nextPrefs = _state.preferences.copyWith(
+        mode: ProtonSelectionMode.fastest,
+        clearCountry: true,
+        clearServerId: true,
+      );
+      _state = _state.copyWith(preferences: nextPrefs);
+      await nextPrefs.save(_prefsStore);
+      if (_isStale(myEpoch)) return false;
+      _notify();
+    }
+
+    if (_proxy.isRunning && _state.isConnected) {
+      await _hotSwapServer(myEpoch);
+    } else if (_state.isConnected) {
+      await connect();
+    }
+    return true;
   }
 
   Future<List<ProtonLogicalServer>> refreshServers({bool force = false}) async {
@@ -534,6 +628,7 @@ class ProtonVpnService extends ChangeNotifier {
         ),
     };
 
+    _clearFastestOverride();
     _state = _state.copyWith(preferences: nextPrefs);
     await nextPrefs.save(_prefsStore);
     if (_isStale(myEpoch)) return;
@@ -563,7 +658,13 @@ class ProtonVpnService extends ChangeNotifier {
       final servers = await refreshServers();
       if (_isStale(myEpoch) || !_proxy.isRunning || !_state.isConnected) return;
 
-      final selected = selectBestServer(servers, _state.preferences);
+      final selected = selectBestServer(
+        servers,
+        _state.preferences,
+        preferredCountry: _state.preferences.mode == ProtonSelectionMode.fastest
+            ? _fastestCountryOverride
+            : null,
+      );
       if (selected == null) {
         throw StateError('No available Proton VPN servers');
       }
@@ -675,7 +776,13 @@ class ProtonVpnService extends ChangeNotifier {
       final servers = await refreshServers();
       if (_isStale(myEpoch)) return;
 
-      final selected = selectBestServer(servers, _state.preferences);
+      final selected = selectBestServer(
+        servers,
+        _state.preferences,
+        preferredCountry: _state.preferences.mode == ProtonSelectionMode.fastest
+            ? _fastestCountryOverride
+            : null,
+      );
       if (selected == null) {
         throw StateError('No available Proton VPN servers');
       }

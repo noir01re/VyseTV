@@ -11,6 +11,7 @@ class _FakeProtonVpnService extends ProtonVpnService {
   int connectCalls = 0;
   int disconnectCalls = 0;
   int logoutCalls = 0;
+  int changeServerCalls = 0;
   bool? lastAutoConnect;
   ProtonSelectionMode? lastMode;
   String? lastHvToken;
@@ -109,6 +110,12 @@ class _FakeProtonVpnService extends ProtonVpnService {
   }
 
   @override
+  Future<bool> changeServerToDifferentCountry() async {
+    changeServerCalls++;
+    return true;
+  }
+
+  @override
   Future<ProtonAuthResult> login({
     required String username,
     required String password,
@@ -147,6 +154,28 @@ const _sampleServer = ProtonLogicalServer(
       domain: 'node-ch-1.protonvpn.net',
       entryIp: '1.2.3.4',
       exitIp: '1.2.3.5',
+      label: '0',
+      status: 1,
+    ),
+  ],
+);
+
+const _secondServer = ProtonLogicalServer(
+  id: 'srv-2',
+  name: 'NL#1',
+  domain: 'nl1.protonvpn.net',
+  entryCountry: 'NL',
+  exitCountry: 'NL',
+  tier: 2,
+  features: 0,
+  load: 30,
+  score: 1.5,
+  status: 1,
+  servers: [
+    ProtonPhysicalServer(
+      domain: 'node-nl-1.protonvpn.net',
+      entryIp: '5.6.7.8',
+      exitIp: '5.6.7.9',
       label: '0',
       status: 1,
     ),
@@ -341,5 +370,69 @@ void main() {
 
     expect(service.lastHvToken, 'hv-tok-123');
     expect(service.lastHvType, 'captcha');
+  });
+
+  testWidgets('Change server button appears only in Fastest mode',
+      (tester) async {
+    final service = _FakeProtonVpnService(
+      const ProtonVpnState(
+        isAuthenticated: true,
+        status: ProtonVpnStatus.connected,
+        localEndpoint: 'http://127.0.0.1:8888',
+        activeServer: _sampleServer,
+        servers: [_sampleServer, _secondServer],
+      ),
+    );
+    addTearDown(service.dispose);
+
+    await tester.pumpWidget(_wrap(ProtonVpnPanel(service: service)));
+    expect(find.text('Change server'), findsOneWidget);
+
+    await tester.tap(find.text('Country'));
+    await tester.pumpAndSettle();
+    expect(find.text('Change server'), findsNothing);
+
+    await tester.tap(find.text('Server').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Change server'), findsNothing);
+
+    await tester.tap(find.text('Fastest'));
+    await tester.pumpAndSettle();
+    expect(find.text('Change server'), findsOneWidget);
+  });
+
+  testWidgets('Change server button invokes service when connected and is disabled when disconnected',
+      (tester) async {
+    final service = _FakeProtonVpnService(
+      const ProtonVpnState(
+        isAuthenticated: true,
+        status: ProtonVpnStatus.disconnected,
+        servers: [_sampleServer, _secondServer],
+      ),
+    );
+    addTearDown(service.dispose);
+
+    await tester.pumpWidget(_wrap(ProtonVpnPanel(service: service)));
+
+    final disabledFinder = find.byWidgetPredicate(
+      (w) => w is OutlinedButton && w.onPressed == null,
+    );
+    expect(disabledFinder, findsOneWidget);
+    await tester.tap(find.text('Change server'));
+    await tester.pump();
+    expect(service.changeServerCalls, 0);
+
+    service.setStateForTest(
+      service.state.copyWith(
+        status: ProtonVpnStatus.connected,
+        localEndpoint: 'http://127.0.0.1:8888',
+        activeServer: _sampleServer,
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Change server'));
+    await tester.pump();
+    expect(service.changeServerCalls, 1);
   });
 }
