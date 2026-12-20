@@ -977,7 +977,7 @@ class _SideRailState extends State<SideRail> {
             if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: ProtonVpnQuickToggle(onOpenSettings: widget.onProfile),
+                child: ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
               ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),
@@ -1052,7 +1052,7 @@ class _SideRailState extends State<SideRail> {
             if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: ProtonVpnQuickToggle(onOpenSettings: widget.onProfile),
+                child: ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
               ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),

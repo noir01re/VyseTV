@@ -236,7 +236,7 @@ void main() {
         requests.add(request);
         if (request.url.path == '/api/auth/v4/info') {
           expect(request.method, 'POST');
-          expect(request.headers['x-pm-appversion'], 'browser-vpn@1.3.17');
+          expect(request.headers['x-pm-appversion'], 'Other');
           final body = json.decode(request.body) as Map<String, dynamic>;
           expect(body['Username'], 'jakubqa');
           expect(body['Intent'], 'Proton');

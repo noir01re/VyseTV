@@ -232,14 +232,16 @@ void main() {
     );
     addTearDown(service.dispose);
 
-    await tester.pumpWidget(_wrap(ProtonVpnQuickToggle(service: service)));
+    await tester.pumpWidget(_wrap(ProtonVpnQuickToggle(service: service, open: true)));
 
-    await tester.tap(find.byType(IconButton));
+    expect(find.text('VPN Off'), findsOneWidget);
+    await tester.tap(find.byType(InkWell));
     await tester.pump();
     expect(service.connectCalls, 1);
     expect(service.state.isConnected, isTrue);
+    expect(find.text('VPN On'), findsOneWidget);
 
-    await tester.tap(find.byType(IconButton));
+    await tester.tap(find.byType(InkWell));
     await tester.pump();
     expect(service.disconnectCalls, 1);
     expect(service.state.status, ProtonVpnStatus.disconnected);
@@ -255,12 +257,14 @@ void main() {
       _wrap(
         ProtonVpnQuickToggle(
           service: service,
+          open: true,
           onOpenSettings: () => opened = true,
         ),
       ),
     );
 
-    await tester.tap(find.byType(IconButton));
+    expect(find.text('Proton VPN'), findsOneWidget);
+    await tester.tap(find.byType(InkWell));
     await tester.pump();
     expect(opened, isTrue);
   });
@@ -272,7 +276,7 @@ void main() {
 
     await tester.pumpWidget(_wrap(ProtonVpnQuickToggle(service: service)));
 
-    await tester.tap(find.byType(IconButton));
+    await tester.tap(find.byType(InkWell));
     await tester.pump();
     expect(
       find.text('Sign in to Proton VPN under Settings → Playback → Network.'),

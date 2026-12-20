@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/layout.dart';
 import '../core/theme.dart';
 import '../data/vpn/proton_models.dart';
 import '../data/vpn/proton_vpn_service.dart';
@@ -769,10 +770,12 @@ class ProtonVpnQuickToggle extends StatelessWidget {
     super.key,
     this.service,
     this.onOpenSettings,
+    this.open = false,
   });
 
   final ProtonVpnService? service;
   final VoidCallback? onOpenSettings;
+  final bool open;
 
   @override
   Widget build(BuildContext context) {
@@ -790,49 +793,91 @@ class ProtonVpnQuickToggle extends StatelessWidget {
         final icon = state.isAuthenticated
             ? _statusIcon(state)
             : Icons.shield_outlined;
+        final label = _quickToggleLabel(state);
+        final iconWidget = state.isConnecting
+            ? Stack(
+                alignment: Alignment.center,
+                children: [
+                  Icon(icon, color: color, size: 22),
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: color,
+                    ),
+                  ),
+                ],
+              )
+            : Icon(icon, color: color, size: 22);
+
+        void handleTap() {
+          if (state.isAuthenticated) {
+            unawaited(vpn.toggle());
+            return;
+          }
+          if (onOpenSettings != null) {
+            onOpenSettings!();
+            return;
+          }
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Sign in to Proton VPN under Settings → Playback → Network.',
+              ),
+              duration: Duration(seconds: 3),
+            ),
+          );
+        }
 
         return Tooltip(
           message: tooltip,
-          child: IconButton(
-            onPressed: () {
-              if (state.isAuthenticated) {
-                unawaited(vpn.toggle());
-                return;
-              }
-              if (onOpenSettings != null) {
-                onOpenSettings!();
-                return;
-              }
-              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                const SnackBar(
-                  content: Text(
-                    'Sign in to Proton VPN under Settings → Playback → Network.',
+          child: InkWell(
+            onTap: handleTap,
+            borderRadius: BorderRadius.circular(14),
+            child: SizedBox(
+              height: 44,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: Layout.railCollapsed,
+                    child: Center(child: iconWidget),
                   ),
-                  duration: Duration(seconds: 3),
-                ),
-              );
-            },
-            icon: state.isConnecting
-                ? Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      Icon(icon, color: color, size: 22),
-                      SizedBox(
-                        width: 28,
-                        height: 28,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
+                  Expanded(
+                    child: AnimatedOpacity(
+                      opacity: open ? 1 : 0,
+                      duration: Duration(milliseconds: open ? 200 : 80),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.clip,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
                           color: color,
                         ),
                       ),
-                    ],
-                  )
-                : Icon(icon, color: color, size: 22),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         );
       },
     );
   }
+}
+
+String _quickToggleLabel(ProtonVpnState state) {
+  if (!state.isAuthenticated) return 'Proton VPN';
+  return switch (state.status) {
+    ProtonVpnStatus.connected => 'VPN On',
+    ProtonVpnStatus.connecting => 'Connecting…',
+    ProtonVpnStatus.error => 'VPN Error',
+    ProtonVpnStatus.disconnected => 'VPN Off',
+  };
 }
 
 Color _statusColor(ProtonVpnState state) => switch (state.status) {

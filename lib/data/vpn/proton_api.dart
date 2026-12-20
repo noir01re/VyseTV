@@ -14,6 +14,7 @@ class ProtonApi {
     ProtonStorage? storage,
     String baseUrl = defaultBaseUrl,
     String appVersion = defaultAppVersion,
+    String authAppVersion = defaultAuthAppVersion,
     ProtonSession? initialSession,
     DateTime Function()? clock,
   })  : _client = client ?? http.Client(),
@@ -21,11 +22,14 @@ class ProtonApi {
         _storage = storage,
         _baseUrl = _normalizeBaseUrl(baseUrl),
         _appVersion = appVersion,
+        _authAppVersion = authAppVersion,
         _session = initialSession,
         _clock = clock ?? DateTime.now;
 
   static const String defaultBaseUrl = 'https://account.proton.me/api';
   static const String defaultAppVersion = 'browser-vpn@1.3.17';
+  // Proton rejects direct SRP login (Code 2011) for browser-vpn@* clients.
+  static const String defaultAuthAppVersion = 'Other';
   static const String _redirectUri = 'https://protonvpn.com';
   static const String _epochHttpDate = 'Thu, 01 Jan 1970 00:00:00 GMT';
 
@@ -39,6 +43,7 @@ class ProtonApi {
   final ProtonStorage? _storage;
   final String _baseUrl;
   final String _appVersion;
+  final String _authAppVersion;
   final DateTime Function() _clock;
 
   ProtonSession? _session;
@@ -48,6 +53,7 @@ class ProtonApi {
   bool get isAuthenticated => _session != null;
   String get baseUrl => _baseUrl;
   String get appVersion => _appVersion;
+  String get authAppVersion => _authAppVersion;
 
   /// Loads any persisted session from storage into memory.
   Future<void> restoreSession() async {
@@ -60,7 +66,7 @@ class ProtonApi {
   Future<ProtonSrpInfo> fetchAuthInfo(String username) async {
     final response = await _client.post(
       _uri('/auth/v4/info'),
-      headers: _headers(),
+      headers: _headers(appVersion: _authAppVersion),
       body: json.encode({
         'Username': username,
         'Intent': 'Proton',
@@ -99,7 +105,7 @@ class ProtonApi {
 
     final response = await _client.post(
       _uri('/auth/v4'),
-      headers: _headers(extra: extraHeaders),
+      headers: _headers(appVersion: _authAppVersion, extra: extraHeaders),
       body: json.encode({
         'Username': username,
         'ClientEphemeral': proofs.clientEphemeralBase64,
@@ -166,7 +172,7 @@ class ProtonApi {
     final current = _requireSession();
     final response = await _client.post(
       _uri('/auth/v4/2fa'),
-      headers: _headers(session: current),
+      headers: _headers(session: current, appVersion: _authAppVersion),
       body: json.encode({'TwoFactorCode': totpCode}),
     );
 
@@ -214,7 +220,10 @@ class ProtonApi {
     for (var attempt = 0; attempt < 2; attempt++) {
       response = await _client.post(
         _uri('/auth/refresh'),
-        headers: _headers(extra: {'x-pm-uid': current.uid}),
+        headers: _headers(
+          appVersion: _authAppVersion,
+          extra: {'x-pm-uid': current.uid},
+        ),
         body: json.encode({
           'UID': current.uid,
           'ResponseType': 'token',
@@ -280,7 +289,11 @@ class ProtonApi {
       if (current == null) return;
       final response = await _client.delete(
         _uri('/auth/v4'),
-        headers: _headers(session: current, jsonContent: false),
+        headers: _headers(
+          session: current,
+          jsonContent: false,
+          appVersion: _authAppVersion,
+        ),
       );
       if (response.statusCode == 200 || response.statusCode == 401) {
         return;
@@ -445,10 +458,11 @@ class ProtonApi {
     ProtonSession? session,
     bool jsonContent = true,
     String accept = 'application/json',
+    String? appVersion,
     Map<String, String>? extra,
   }) {
     final headers = <String, String>{
-      'x-pm-appversion': _appVersion,
+      'x-pm-appversion': appVersion ?? _appVersion,
       'Accept': accept,
     };
     if (jsonContent) {
