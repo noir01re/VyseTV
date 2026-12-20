@@ -454,54 +454,55 @@ class StreamProxy {
     if (up.statusCode >= 400) RelayLog.instance.trouble('piece', 'HTTP ${up.statusCode}', host: Uri.tryParse(target)?.host ?? '');
     final zipped = _gzipped(up);
     final body = StreamIterator<List<int>>(zipped ? up.cast<List<int>>().transform(gzip.decoder) : up);
-    // the first bytes say whether the piece is video dressed up as a PNG picture
-    final head = BytesBuilder(copy: false);
-    ({int start, int? length})? inside;
-    while (up.statusCode < 300 && await body.moveNext()) {
-      head.add(body.current);
-      final bytes = head.toBytes();
-      if (!_png(bytes)) break;
-      inside = hiddenVideo(bytes);
-      if (inside != null || bytes.length >= 65536) break;
-    }
-    // where this answer's bytes sit in the piece, so a transfer that breaks off can be carried on
-    // with a range (not for a compressed answer, nor one whose length is not said)
-    final span = zipped || up.statusCode >= 300 ? null : _span(up);
-    final res = req.response;
-    if (inside != null) {
-      final total = zipped ? -1 : up.contentLength;
-      final length = inside.length ?? (total >= 0 ? total - inside.start : null);
-      if (length != null) _hidden[target] = (start: inside.start, length: length);
-      if (range != null && length != null) {
-        // asked for a part before the relay knew: ask again for that part of the video
-        await body.cancel();
-        return _hiddenPart(req, target, range, (start: inside.start, length: length));
+    try {
+      // the first bytes say whether the piece is video dressed up as a PNG picture
+      final head = BytesBuilder(copy: false);
+      ({int start, int? length})? inside;
+      while (up.statusCode < 300 && await body.moveNext()) {
+        head.add(body.current);
+        final bytes = head.toBytes();
+        if (!_png(bytes)) break;
+        inside = hiddenVideo(bytes);
+        if (inside != null || bytes.length >= 65536) break;
       }
-      res
-        ..statusCode = HttpStatus.ok
-        ..headers.contentType = ContentType('video', 'mp2t');
-      if (length != null) res.headers.contentLength = length;
+      // where this answer's bytes sit in the piece, so a transfer that breaks off can be carried on
+      // with a range (not for a compressed answer, nor one whose length is not said)
+      final span = zipped || up.statusCode >= 300 ? null : _span(up);
+      final res = req.response;
+      if (inside != null) {
+        final total = zipped ? -1 : up.contentLength;
+        final length = inside.length ?? (total >= 0 ? total - inside.start : null);
+        if (length != null) _hidden[target] = (start: inside.start, length: length);
+        if (range != null && length != null) {
+          // asked for a part before the relay knew: ask again for that part of the video
+          await body.cancel();
+          return await _hiddenPart(req, target, range, (start: inside.start, length: length));
+        }
+        res
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType('video', 'mp2t');
+        if (length != null) res.headers.contentLength = length;
+        res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        if (req.method != 'HEAD') await res.addStream(_window(_resumable(target, body, head.toBytes(), span, seeks: seeks), inside.start, length));
+        return await res.close();
+      }
+      res.statusCode = up.statusCode;
+      res.headers.contentType = _segmentType(up.headers.contentType, target, ending: ending);
+      if (up.contentLength >= 0 && !zipped) res.headers.contentLength = up.contentLength;
+      final cr = up.headers.value(HttpHeaders.contentRangeHeader);
+      if (cr != null) res.headers.set(HttpHeaders.contentRangeHeader, cr);
+      // (a busy host's "wait this long" goes on to the player, which waits it out: Media3's
+      // ServerBusyPolicy on Android)
+      final wait = up.headers.value(HttpHeaders.retryAfterHeader);
+      if (up.statusCode >= 400 && wait != null) res.headers.set(HttpHeaders.retryAfterHeader, wait);
       res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-      if (req.method != 'HEAD') await res.addStream(_window(_resumable(target, body, head.toBytes(), span, seeks: seeks), inside.start, length));
+      if (req.method != 'HEAD') {
+        await res.addStream(_resumable(target, body, head.takeBytes(), span, seeks: seeks));
+      }
+      await res.close();
+    } finally {
       await body.cancel();
-      return res.close();
     }
-    res.statusCode = up.statusCode;
-    res.headers.contentType = _segmentType(up.headers.contentType, target, ending: ending);
-    if (up.contentLength >= 0 && !zipped) res.headers.contentLength = up.contentLength;
-    final cr = up.headers.value(HttpHeaders.contentRangeHeader);
-    if (cr != null) res.headers.set(HttpHeaders.contentRangeHeader, cr);
-    // (a busy host's "wait this long" goes on to the player, which waits it out: Media3's
-    // ServerBusyPolicy on Android)
-    final wait = up.headers.value(HttpHeaders.retryAfterHeader);
-    if (up.statusCode >= 400 && wait != null) res.headers.set(HttpHeaders.retryAfterHeader, wait);
-    res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
-    if (req.method == 'HEAD') {
-      await body.cancel();
-    } else {
-      await res.addStream(_resumable(target, body, head.takeBytes(), span, seeks: seeks));
-    }
-    await res.close();
   }
 
   /// Where an answer's body sits in the file it is part of, first and last byte: from its
@@ -812,7 +813,16 @@ class StreamProxy {
     }
     _hosts[uri.host]?.forEach(rq.headers.set);
     if (range != null) rq.headers.set(HttpHeaders.rangeHeader, range);
-    return rq.close().timeout(const Duration(seconds: 20));
+    return rq.close().timeout(
+      const Duration(seconds: 20),
+      onTimeout: () {
+        rq.abort();
+        throw TimeoutException(
+          'Request timed out after 20s',
+          const Duration(seconds: 20),
+        );
+      },
+    );
   }
 
   /// `.top` video hosts and the Movy API take movy.sx, as in the relay's `$pipe_referer` map;

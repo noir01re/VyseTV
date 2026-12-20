@@ -989,5 +989,185 @@ void main() {
       final headers = await reader.readHeaders();
       expect(_statusLine(headers), 'HTTP/1.1 431 Request Header Fields Too Large');
     });
+
+    test('tears down SecureSocket CONNECT tunnel when client closes even if upstream never closes', () async {
+      final upstreamDone = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
+          );
+          await socket.flush();
+          // Deliberately keep upstream open and never close on client EOF.
+          // readAllText() completes as soon as the proxy tears down its side.
+          await reader.readAllText().catchError((_) => '');
+        } finally {
+          await reader.dispose();
+          if (!upstreamDone.isCompleted) upstreamDone.complete();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        halfCloseTimeout: const Duration(milliseconds: 100),
+        upstreamConnector: (host, port) async {
+          final raw = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            upstreamServer.port,
+          );
+          return _FakeSecureSocket(raw);
+        },
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+
+      client.add(
+        latin1.encode(
+          'CONNECT example.com:443 HTTP/1.1\r\n'
+          'Host: example.com:443\r\n'
+          '\r\n',
+        ),
+      );
+      await client.flush();
+
+      expect(
+        _statusLine(await reader.readHeaders()),
+        'HTTP/1.1 200 Connection Established',
+      );
+      expect(proxy.activeConnections, 1);
+
+      // Client closes its side; tunnel must still tear down after grace timer.
+      await client.close();
+      await upstreamDone.future.timeout(const Duration(seconds: 2));
+
+      // Wait briefly for proxy finally block to decrement activeConnections.
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (proxy.activeConnections != 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(proxy.activeConnections, 0);
+    });
+
+    test('caps active connections with 503 and recovers after close', () async {
+      final releaseTunnels = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
+          );
+          await socket.flush();
+          await releaseTunnels.future;
+          await socket.close();
+        } catch (_) {
+          // Client may close before release.
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        maxActiveConnections: 2,
+        halfCloseTimeout: const Duration(milliseconds: 100),
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(() async {
+        if (!releaseTunnels.isCompleted) releaseTunnels.complete();
+        await proxy.stop();
+      });
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      // Open 2 tunnels up to the cap.
+      final client1 = await _connectProxy(proxy);
+      final reader1 = _SocketHarness(client1);
+      addTearDown(reader1.dispose);
+      client1.add(
+        latin1.encode('CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n'),
+      );
+      await client1.flush();
+      expect(_statusLine(await reader1.readHeaders()), 'HTTP/1.1 200 Connection Established');
+
+      final client2 = await _connectProxy(proxy);
+      final reader2 = _SocketHarness(client2);
+      addTearDown(reader2.dispose);
+      client2.add(
+        latin1.encode('CONNECT b.example:443 HTTP/1.1\r\nHost: b.example:443\r\n\r\n'),
+      );
+      await client2.flush();
+      expect(_statusLine(await reader2.readHeaders()), 'HTTP/1.1 200 Connection Established');
+
+      expect(proxy.activeConnections, 2);
+
+      // Third connection must be rejected with 503.
+      final client3 = await _connectProxy(proxy);
+      final reader3 = _SocketHarness(client3);
+      addTearDown(reader3.dispose);
+      expect(_statusLine(await reader3.readHeaders()), 'HTTP/1.1 503 Service Unavailable');
+      expect(proxy.activeConnections, 2);
+
+      // Close active tunnels and confirm recovery.
+      releaseTunnels.complete();
+      await client1.close();
+      await client2.close();
+
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (proxy.activeConnections != 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(proxy.activeConnections, 0);
+
+      final client4 = await _connectProxy(proxy);
+      final reader4 = _SocketHarness(client4);
+      addTearDown(reader4.dispose);
+      client4.add(
+        latin1.encode('CONNECT c.example:443 HTTP/1.1\r\nHost: c.example:443\r\n\r\n'),
+      );
+      await client4.flush();
+      expect(_statusLine(await reader4.readHeaders()), 'HTTP/1.1 200 Connection Established');
+    });
   });
+}
+
+class _FakeSecureSocket implements SecureSocket {
+  _FakeSecureSocket(this._inner);
+  final Socket _inner;
+
+  @override
+  void add(List<int> data) => _inner.add(data);
+
+  @override
+  Future<void> flush() => _inner.flush();
+
+  @override
+  Future<void> close() => _inner.close();
+
+  @override
+  void destroy() => _inner.destroy();
+
+  @override
+  Future<void> get done => _inner.done;
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) =>
+      _inner.listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

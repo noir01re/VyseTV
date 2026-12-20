@@ -173,7 +173,9 @@ class ProtonLocalProxy {
     UpstreamConnector? directConnector,
     Duration connectTimeout = const Duration(seconds: 15),
     Duration headerTimeout = const Duration(seconds: 15),
+    Duration halfCloseTimeout = const Duration(seconds: 3),
     int maxHeaderBytes = 65536,
+    int maxActiveConnections = 128,
     List<String> extraBypassDomains = const <String>[],
     ProxyAuthRefreshCallback? onAuthRequired,
     void Function(String message)? onLog,
@@ -183,7 +185,9 @@ class ProtonLocalProxy {
         _directConnector = directConnector ??
             ((host, port) => Socket.connect(host, port, timeout: connectTimeout)),
         _headerTimeout = headerTimeout,
+        _halfCloseTimeout = halfCloseTimeout,
         _maxHeaderBytes = maxHeaderBytes,
+        _maxActiveConnections = maxActiveConnections,
         _extraBypassDomains = List<String>.unmodifiable(extraBypassDomains),
         _onAuthRequired = onAuthRequired,
         _onLog = onLog;
@@ -191,7 +195,9 @@ class ProtonLocalProxy {
   final UpstreamConnector _upstreamConnector;
   final UpstreamConnector _directConnector;
   final Duration _headerTimeout;
+  final Duration _halfCloseTimeout;
   final int _maxHeaderBytes;
+  final int _maxActiveConnections;
   final List<String> _extraBypassDomains;
   final void Function(String message)? _onLog;
 
@@ -323,8 +329,14 @@ class ProtonLocalProxy {
   }
 
   Future<void> _handleClient(Socket client) async {
-    final connEpoch = _lifecycleEpoch;
     _suppressSocketDoneError(client);
+    if (_activeClientSockets.length >= _maxActiveConnections) {
+      await _sendError(client, 503, 'Service Unavailable');
+      _safeDestroy(client);
+      return;
+    }
+
+    final connEpoch = _lifecycleEpoch;
     _activeSockets.add(client);
     _activeClientSockets.add(client);
     final clientReader = _BufferedSocketReader(client);
@@ -773,9 +785,20 @@ class ProtonLocalProxy {
     _BufferedSocketReader remoteReader,
   ) async {
     final done = Completer<void>();
+    Timer? halfCloseTimer;
 
     void finish() {
+      halfCloseTimer?.cancel();
+      halfCloseTimer = null;
       if (!done.isCompleted) done.complete();
+    }
+
+    void scheduleTeardown() {
+      halfCloseTimer ??= Timer(_halfCloseTimeout, () {
+        _safeDestroy(clientReader.socket);
+        _safeDestroy(remoteReader.socket);
+        finish();
+      });
     }
 
     var clientDone = false;
@@ -789,16 +812,16 @@ class ProtonLocalProxy {
       try {
         await source.pipeTo(destination);
         await _safeFlush(destination);
-        if (destination is! SecureSocket) {
-          await _safeClose(destination);
-        }
         if (isRemoteToClient) {
           remoteDone = true;
         } else {
           clientDone = true;
         }
         if (clientDone && remoteDone) {
+          await _safeClose(destination);
           finish();
+        } else {
+          scheduleTeardown();
         }
       } catch (_) {
         finish();
@@ -812,20 +835,34 @@ class ProtonLocalProxy {
       forward(remoteReader, clientReader.socket, isRemoteToClient: true),
     );
 
-    await done.future;
+    try {
+      await done.future;
+    } finally {
+      halfCloseTimer?.cancel();
+      _safeDestroy(clientReader.socket);
+      _safeDestroy(remoteReader.socket);
+    }
   }
 
   Future<void> _forwardAndHalfClose(
     _BufferedSocketReader source,
     Socket destination,
   ) async {
+    Timer? closeTimer;
     try {
       await source.pipeTo(destination);
       await _safeFlush(destination);
-      if (destination is! SecureSocket) {
-        await _safeClose(destination);
+      if (_activeSockets.contains(destination)) {
+        closeTimer = Timer(_halfCloseTimeout, () {
+          if (_activeSockets.contains(destination)) {
+            unawaited(_safeClose(destination));
+            _safeDestroy(destination);
+          }
+        });
       }
-    } catch (_) {}
+    } catch (_) {
+      closeTimer?.cancel();
+    }
   }
 
   Future<void> _pipeRemoteToClient(
