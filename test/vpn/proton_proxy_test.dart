@@ -1263,6 +1263,171 @@ void main() {
       }
       expect(proxy.activeConnections, 0);
     });
+
+    test('closes idle plain-HTTP response streams after idleTimeout', () async {
+      final releaseUpstream = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode(
+              'HTTP/1.1 200 OK\r\n'
+              'Content-Length: 100\r\n'
+              '\r\n'
+              'hello',
+            ),
+          );
+          await socket.flush();
+          await releaseUpstream.future;
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        idleTimeout: const Duration(milliseconds: 120),
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(() async {
+        if (!releaseUpstream.isCompleted) releaseUpstream.complete();
+        await proxy.stop();
+      });
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+      client.add(
+        latin1.encode(
+          'GET http://example.com/slow HTTP/1.1\r\n'
+          'Host: example.com\r\n'
+          '\r\n',
+        ),
+      );
+      await client.flush();
+
+      final headers = await reader.readHeaders();
+      expect(_statusLine(headers), 'HTTP/1.1 200 OK');
+
+      // Upstream stalls after sending 5 of 100 bytes; proxy must close the
+      // response stream after idleTimeout.
+      final body = await reader.readAllText().timeout(const Duration(seconds: 2));
+      expect(body, 'hello');
+
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (proxy.activeConnections != 0 && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(proxy.activeConnections, 0);
+    });
+
+    test('logs 503 when active connection cap is reached', () async {
+      final logs = <String>[];
+      final releaseTunnel = Completer<void>();
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          socket.add(
+            latin1.encode('HTTP/1.1 200 Connection Established\r\n\r\n'),
+          );
+          await socket.flush();
+          await releaseTunnel.future;
+          await socket.close();
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        maxActiveConnections: 1,
+        onLog: logs.add,
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(() async {
+        if (!releaseTunnel.isCompleted) releaseTunnel.complete();
+        await proxy.stop();
+      });
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final holder = await _connectProxy(proxy);
+      final holderReader = _SocketHarness(holder);
+      addTearDown(holderReader.dispose);
+      holder.add(
+        latin1.encode('CONNECT held.example:443 HTTP/1.1\r\nHost: held.example:443\r\n\r\n'),
+      );
+      await holder.flush();
+      expect(
+        _statusLine(await holderReader.readHeaders()),
+        'HTTP/1.1 200 Connection Established',
+      );
+
+      final rejected = await _connectProxy(proxy);
+      final rejectedReader = _SocketHarness(rejected);
+      addTearDown(rejectedReader.dispose);
+      expect(
+        _statusLine(await rejectedReader.readHeaders()),
+        'HTTP/1.1 503 Service Unavailable',
+      );
+      expect(logs.any((msg) => msg.contains('503')), isTrue);
+    });
+
+    test('logs 502 and 407 upstream errors via onLog', () async {
+      final logs = <String>[];
+      var attempt = 0;
+      final upstreamServer = await _bindMockServer((socket) async {
+        final reader = _SocketHarness(socket);
+        try {
+          await reader.readHeaders();
+          attempt++;
+          if (attempt == 1) {
+            socket.add(
+              latin1.encode(
+                'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                'Proxy-Authenticate: Basic realm="Proton"\r\n'
+                '\r\n',
+              ),
+            );
+            await socket.flush();
+          } else {
+            // Close without response headers to trigger 502.
+            await socket.close();
+          }
+        } catch (_) {
+        } finally {
+          await reader.dispose();
+        }
+      });
+
+      final proxy = ProtonLocalProxy(
+        onLog: logs.add,
+        onAuthRequired: () async => _makeCreds(username: 'u2', password: 'p2'),
+        upstreamConnector: (host, port) =>
+            Socket.connect(InternetAddress.loopbackIPv4, upstreamServer.port),
+      );
+      addTearDown(proxy.stop);
+      await proxy.start(server: _makeServer(), credentials: _makeCreds());
+
+      final client = await _connectProxy(proxy);
+      final reader = _SocketHarness(client);
+      addTearDown(reader.dispose);
+      client.add(
+        latin1.encode('CONNECT log.example:443 HTTP/1.1\r\nHost: log.example:443\r\n\r\n'),
+      );
+      await client.flush();
+      expect(
+        _statusLine(await reader.readHeaders()),
+        'HTTP/1.1 502 Bad Gateway',
+      );
+
+      expect(logs.any((msg) => msg.contains('407')), isTrue);
+      expect(logs.any((msg) => msg.contains('502')), isTrue);
+    });
   });
 }
 

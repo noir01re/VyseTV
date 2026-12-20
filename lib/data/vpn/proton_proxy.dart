@@ -174,9 +174,9 @@ class ProtonLocalProxy {
     Duration connectTimeout = const Duration(seconds: 15),
     Duration headerTimeout = const Duration(seconds: 15),
     Duration halfCloseTimeout = const Duration(seconds: 3),
-    Duration idleTimeout = const Duration(seconds: 60),
+    Duration idleTimeout = const Duration(seconds: 30),
     int maxHeaderBytes = 65536,
-    int maxActiveConnections = 128,
+    int maxActiveConnections = 256,
     List<String> extraBypassDomains = const <String>[],
     ProxyAuthRefreshCallback? onAuthRequired,
     void Function(String message)? onLog,
@@ -334,6 +334,10 @@ class ProtonLocalProxy {
   Future<void> _handleClient(Socket client) async {
     _suppressSocketDoneError(client);
     if (_activeClientSockets.length >= _maxActiveConnections) {
+      _log(
+        'Rejecting client with 503: active connection cap reached '
+        '(${_activeClientSockets.length}/$_maxActiveConnections)',
+      );
       await _sendError(client, 503, 'Service Unavailable');
       _safeDestroy(client);
       return;
@@ -432,6 +436,10 @@ class ProtonLocalProxy {
       final server = _server;
       final creds = _credentials;
       if (server == null || creds == null) {
+        _log(
+          'CONNECT rejected with 503 for ${authority.formatted}: '
+          'proxy not configured',
+        );
         await _sendError(client, 503, 'Service Unavailable');
         return;
       }
@@ -467,12 +475,20 @@ class ProtonLocalProxy {
           headerTimeout: _headerTimeout,
         );
         if (respHeaderBytes == null) {
+          _log(
+            'Upstream CONNECT returned empty/incomplete headers (502) '
+            'for ${authority.formatted}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
 
         final response = _parseHttpResponse(respHeaderBytes);
         if (response == null) {
+          _log(
+            'Upstream CONNECT returned malformed headers (502) '
+            'for ${authority.formatted}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
@@ -491,10 +507,18 @@ class ProtonLocalProxy {
             return;
           }
           if (refreshed != null) {
+            _log(
+              'Upstream CONNECT got 407 for ${authority.formatted}; '
+              'retrying with refreshed credentials',
+            );
             keepUpstreamForLoop = true;
             continue;
           }
 
+          _log(
+            'Upstream CONNECT got 407 for ${authority.formatted}; '
+            'credential refresh failed',
+          );
           headersSent = true;
           await _sendRawResponseHeaders(
             client,
@@ -516,6 +540,10 @@ class ProtonLocalProxy {
           return;
         }
 
+        _log(
+          'Upstream CONNECT rejected with ${response.statusCode} '
+          'for ${authority.formatted} (attempt ${attempt + 1})',
+        );
         headersSent = true;
         await _sendRawResponseHeaders(
           client,
@@ -525,6 +553,10 @@ class ProtonLocalProxy {
         );
         return;
       } on _HeaderTooLargeException {
+        _log(
+          'Upstream CONNECT response headers too large (502) '
+          'for ${authority.formatted}',
+        );
         if (!headersSent) {
           await _sendError(client, 502, 'Bad Gateway');
         }
@@ -601,11 +633,19 @@ class ProtonLocalProxy {
           headerTimeout: _headerTimeout,
         );
         if (respHeaderBytes == null) {
+          _log(
+            'Direct HTTP returned empty/incomplete headers (502) '
+            'for ${targetInfo.host}:${targetInfo.port}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
         final response = _parseHttpResponse(respHeaderBytes);
         if (response == null) {
+          _log(
+            'Direct HTTP returned malformed headers (502) '
+            'for ${targetInfo.host}:${targetInfo.port}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
@@ -615,6 +655,10 @@ class ProtonLocalProxy {
         await _pipeRemoteToClient(directReader, client);
         unawaited(clientToDirect);
       } on _HeaderTooLargeException {
+        _log(
+          'Direct HTTP response headers too large (502) '
+          'for ${targetInfo.host}:${targetInfo.port}',
+        );
         if (!headersSent) {
           await _sendError(client, 502, 'Bad Gateway');
         }
@@ -637,6 +681,10 @@ class ProtonLocalProxy {
       final server = _server;
       final creds = _credentials;
       if (server == null || creds == null) {
+        _log(
+          'HTTP rejected with 503 for ${targetInfo.absoluteForm}: '
+          'proxy not configured',
+        );
         await _sendError(client, 503, 'Service Unavailable');
         return;
       }
@@ -682,12 +730,20 @@ class ProtonLocalProxy {
           headerTimeout: _headerTimeout,
         );
         if (respHeaderBytes == null) {
+          _log(
+            'Upstream HTTP returned empty/incomplete headers (502) '
+            'for ${targetInfo.absoluteForm}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
 
         final response = _parseHttpResponse(respHeaderBytes);
         if (response == null) {
+          _log(
+            'Upstream HTTP returned malformed headers (502) '
+            'for ${targetInfo.absoluteForm}',
+          );
           await _sendError(client, 502, 'Bad Gateway');
           return;
         }
@@ -704,10 +760,18 @@ class ProtonLocalProxy {
             return;
           }
           if (refreshed != null) {
+            _log(
+              'Upstream HTTP got 407 for ${targetInfo.absoluteForm}; '
+              'retrying with refreshed credentials',
+            );
             keepUpstreamForLoop = true;
             continue;
           }
 
+          _log(
+            'Upstream HTTP got 407 for ${targetInfo.absoluteForm}; '
+            'credential refresh failed',
+          );
           headersSent = true;
           await _sendRawResponseHeaders(
             client,
@@ -718,6 +782,13 @@ class ProtonLocalProxy {
           return;
         }
 
+        if (response.statusCode == 407) {
+          _log(
+            'Upstream HTTP got 407 for ${targetInfo.absoluteForm} '
+            '(attempt ${attempt + 1})',
+          );
+        }
+
         clientToUpstream ??= _forwardAndHalfClose(clientReader, upstream);
         headersSent = true;
         await _sendRawResponseHeaders(client, response, forceClose: true);
@@ -725,6 +796,10 @@ class ProtonLocalProxy {
         unawaited(clientToUpstream);
         return;
       } on _HeaderTooLargeException {
+        _log(
+          'Upstream HTTP response headers too large (502) '
+          'for ${targetInfo.absoluteForm}',
+        );
         if (!headersSent) {
           await _sendError(client, 502, 'Bad Gateway');
         }
@@ -877,11 +952,28 @@ class ProtonLocalProxy {
     _BufferedSocketReader remoteReader,
     Socket client,
   ) async {
+    Timer? idleTimer;
+    var finished = false;
+
+    void resetIdleTimer() {
+      if (finished) return;
+      idleTimer?.cancel();
+      idleTimer = Timer(_idleTimeout, () {
+        _safeDestroy(remoteReader.socket);
+        _safeDestroy(client);
+      });
+    }
+
+    resetIdleTimer();
     try {
-      await remoteReader.pipeTo(client);
+      await remoteReader.pipeTo(client, onData: resetIdleTimer);
       await _safeFlush(client);
       await _safeClose(client);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      finished = true;
+      idleTimer?.cancel();
+    }
   }
 
   Future<void> _sendRawResponseHeaders(
@@ -1307,7 +1399,7 @@ class _BufferedSocketReader {
     if (destination != null) {
       _pause();
       _pipeOnData?.call();
-      unawaited(_forwardChunk(destination, chunk));
+      _forwardChunk(destination, chunk);
       return;
     }
 
@@ -1316,10 +1408,9 @@ class _BufferedSocketReader {
     _completeWaiter();
   }
 
-  Future<void> _forwardChunk(Socket destination, Uint8List chunk) async {
+  void _forwardChunk(Socket destination, Uint8List chunk) {
     try {
       destination.add(chunk);
-      await destination.flush();
     } catch (error, stackTrace) {
       if (_pipeDestination == destination) {
         _pipeDestination = null;

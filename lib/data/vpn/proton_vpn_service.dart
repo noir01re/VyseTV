@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show stderr;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -239,6 +240,10 @@ class ProtonVpnService extends ChangeNotifier {
   static const int _codeInvalidRefreshToken = 10013;
   static const Duration _refreshRetryDelay = Duration(seconds: 30);
 
+  static void _defaultProxyLog(String message) {
+    stderr.writeln('[proton-proxy] $message');
+  }
+
   ProtonVpnService({
     ProtonStorage? storage,
     ProtonApi? api,
@@ -248,9 +253,10 @@ class ProtonVpnService extends ChangeNotifier {
     Duration serverCacheTtl = const Duration(minutes: 10),
     Duration tokenRefreshMargin = const Duration(minutes: 2),
     Duration minRefreshDelay = const Duration(seconds: 5),
+    void Function(String message)? onLog,
   })  : _storage = storage ?? ProtonStorage(),
         _clock = clock ?? DateTime.now,
-        _proxy = proxy ?? ProtonLocalProxy(),
+        _proxy = proxy ?? ProtonLocalProxy(onLog: onLog ?? _defaultProxyLog),
         _prefsStore = prefsStore ?? const SharedPreferencesProtonPrefsStore(),
         _serverCacheTtl = serverCacheTtl,
         _tokenRefreshMargin = tokenRefreshMargin,

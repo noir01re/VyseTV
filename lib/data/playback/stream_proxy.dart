@@ -25,7 +25,7 @@ class StreamProxy {
   Future<HttpServer>? _starting;
   final _client = HttpClient()
     ..autoUncompress = false
-    ..idleTimeout = const Duration(seconds: 30)
+    ..idleTimeout = const Duration(seconds: 15)
     ..maxConnectionsPerHost = 16
     ..connectionTimeout = const Duration(seconds: 10);
   final _vod = <String, String>{}; // finished (VOD) playlists never change; keep their text
