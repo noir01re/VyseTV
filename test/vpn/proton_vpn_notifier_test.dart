@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vyse_tv/data/notifications/local_notifications.dart';
@@ -198,6 +200,63 @@ void main() {
       expect(shownOs, hasLength(2));
     });
 
+    test('hot-swap cancels prior notification before show when enabled',
+        () async {
+      final events = <String>[];
+      final notifications = LocalNotifications(
+        isTvOverride: () => false,
+        initializeHook: (settings, onResponse) async => true,
+        showHook: ({
+          required id,
+          title,
+          body,
+          notificationDetails,
+          payload,
+        }) async {
+          events.add('show:$id:$title');
+        },
+        cancelHook: ({required id, tag}) async {
+          events.add('cancel:$id');
+        },
+      );
+
+      final notifier = ProtonVpnNotifier(
+        service: service,
+        notifications: notifications,
+        showToastFn: (context, message, {icon = Icons.shield_rounded}) {},
+        overlayContextProvider: () => fakeOverlayContext,
+        logFn: logs.add,
+        schedulePostFrameFn: postFrameCallbacks.add,
+        cancelBeforeShow: true,
+      )..start();
+      addTearDown(notifier.dispose);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-1', name: 'US-FREE#131', exitCountry: 'US'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-2', name: 'MX-FREE#11', exitCountry: 'MX'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(events, [
+        'cancel:${ProtonVpnNotifier.notificationId}',
+        'show:${ProtonVpnNotifier.notificationId}:Proton VPN connected',
+        'cancel:${ProtonVpnNotifier.notificationId}',
+        'show:${ProtonVpnNotifier.notificationId}:Proton VPN server changed',
+      ]);
+    });
+
     test('disconnect and error reset dedupe so reconnecting fires again',
         () async {
       final notifier = createNotifier()..start();
@@ -224,7 +283,9 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(shownOs, hasLength(2));
+      expect(shownOs, hasLength(3));
+      expect(shownOs[1].title, 'Proton VPN disconnected');
+      expect(shownOs[2].title, 'Proton VPN connected');
 
       // Error then reconnect to same server.
       service.emit(
@@ -241,7 +302,192 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(shownOs, hasLength(3));
+      expect(shownOs, hasLength(5));
+      expect(shownOs[3].title, 'Proton VPN disconnected');
+      expect(shownOs[4].title, 'Proton VPN connected');
+    });
+
+    test('initial disconnected startup does not fire disconnect notification',
+        () async {
+      final notifier = createNotifier()..start();
+      addTearDown(notifier.dispose);
+
+      await Future<void>.delayed(Duration.zero);
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.connecting));
+      service.emit(
+        const ProtonVpnState(
+          status: ProtonVpnStatus.error,
+          errorMessage: 'initial failure',
+        ),
+      );
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.disconnected));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(shownOs, isEmpty);
+      expect(shownToasts, isEmpty);
+    });
+
+    test(
+        'connect -> disconnected fires disconnect notification once with previous server',
+        () async {
+      final notifier = createNotifier()..start();
+      addTearDown(notifier.dispose);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-1', name: 'CH#42', exitCountry: 'CH'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(shownOs, hasLength(1));
+
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.disconnected));
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.disconnected));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(shownOs, hasLength(2));
+      expect(shownOs.last.title, 'Proton VPN disconnected');
+      expect(shownOs.last.body, 'Disconnected from CH#42 (CH)');
+      expect(
+        logs.any(
+          (l) => l == '[ProtonVpnNotifier] transition=disconnected server=CH#42',
+        ),
+        isTrue,
+      );
+    });
+
+    test(
+        'connect -> connecting -> disconnected fires disconnect notification exactly once',
+        () async {
+      final notifier = createNotifier()..start();
+      addTearDown(notifier.dispose);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-1', name: 'DE#11', exitCountry: 'DE'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(shownOs, hasLength(1));
+
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.connecting));
+      await Future<void>.delayed(Duration.zero);
+      expect(shownOs, hasLength(1));
+
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.disconnected));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(shownOs, hasLength(2));
+      expect(shownOs.last.title, 'Proton VPN disconnected');
+      expect(shownOs.last.body, 'Disconnected from DE#11 (DE)');
+    });
+
+    test('connect -> error fires disconnect notification once', () async {
+      final notifier = createNotifier()..start();
+      addTearDown(notifier.dispose);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-1', name: 'NL#7', exitCountry: 'NL'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(shownOs, hasLength(1));
+
+      service.emit(
+        const ProtonVpnState(
+          status: ProtonVpnStatus.error,
+          errorMessage: 'tunnel drop',
+        ),
+      );
+      service.emit(const ProtonVpnState(status: ProtonVpnStatus.disconnected));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(shownOs, hasLength(2));
+      expect(shownOs.last.title, 'Proton VPN disconnected');
+      expect(shownOs.last.body, 'Disconnected from NL#7 (NL)');
+    });
+
+    test(
+        'rapid consecutive swaps serialize cancel and show strictly in order',
+        () async {
+      final events = <String>[];
+      final firstShowCompleter = Completer<void>();
+      var showCallCount = 0;
+
+      final notifications = LocalNotifications(
+        isTvOverride: () => false,
+        initializeHook: (settings, onResponse) async => true,
+        showHook: ({
+          required id,
+          title,
+          body,
+          notificationDetails,
+          payload,
+        }) async {
+          showCallCount++;
+          events.add('show_start:$title');
+          if (showCallCount == 1) {
+            await firstShowCompleter.future;
+          }
+          events.add('show_end:$title');
+        },
+        cancelHook: ({required id, tag}) async {
+          events.add('cancel:$id');
+        },
+      );
+
+      final notifier = ProtonVpnNotifier(
+        service: service,
+        notifications: notifications,
+        showToastFn: (context, message, {icon = Icons.shield_rounded}) {},
+        overlayContextProvider: () => fakeOverlayContext,
+        logFn: logs.add,
+        schedulePostFrameFn: postFrameCallbacks.add,
+        cancelBeforeShow: true,
+      )..start();
+      addTearDown(notifier.dispose);
+
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-1', name: 'US#1', exitCountry: 'US'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      service.emit(
+        ProtonVpnState(
+          status: ProtonVpnStatus.connected,
+          activeServer: _server(id: 'srv-2', name: 'MX#2', exitCountry: 'MX'),
+          localEndpoint: 'http://127.0.0.1:41234',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // Second cancel must wait until first show finishes.
+      expect(events, [
+        'cancel:${ProtonVpnNotifier.notificationId}',
+        'show_start:Proton VPN connected',
+      ]);
+
+      firstShowCompleter.complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(events, [
+        'cancel:${ProtonVpnNotifier.notificationId}',
+        'show_start:Proton VPN connected',
+        'show_end:Proton VPN connected',
+        'cancel:${ProtonVpnNotifier.notificationId}',
+        'show_start:Proton VPN server changed',
+        'show_end:Proton VPN server changed',
+      ]);
     });
 
     testWidgets(

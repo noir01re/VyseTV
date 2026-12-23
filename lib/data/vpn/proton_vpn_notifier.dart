@@ -1,5 +1,4 @@
-import 'dart:async';
-import 'dart:io' show stderr;
+import 'dart:io' show Platform, stderr;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -16,9 +15,16 @@ typedef ProtonVpnToastCallback = void Function(
   IconData icon,
 });
 
+enum _VpnTransition {
+  connected,
+  serverChanged,
+  disconnected,
+}
+
 /// Sends an OS desktop notification when VyseTV's in-app Proton VPN connects
-/// (including startup auto-connect) or hot-swaps to a different server, with
-/// an in-app toast fallback if OS notifications fail or are unavailable.
+/// (including startup auto-connect), hot-swaps to a different server, or
+/// disconnects, with an in-app toast fallback if OS notifications fail or are
+/// unavailable.
 class ProtonVpnNotifier {
   ProtonVpnNotifier({
     ProtonVpnService? service,
@@ -27,13 +33,15 @@ class ProtonVpnNotifier {
     BuildContext? Function()? overlayContextProvider,
     void Function(String line)? logFn,
     void Function(VoidCallback callback)? schedulePostFrameFn,
+    bool? cancelBeforeShow,
   })  : _service = service ?? ProtonVpnService.instance,
         _notifications = notifications ?? LocalNotifications.instance,
         _showToastFn = showToastFn ?? _defaultShowToast,
         _overlayContextProvider =
             overlayContextProvider ?? _defaultOverlayContext,
         _log = logFn ?? _defaultLog,
-        _schedulePostFrame = schedulePostFrameFn ?? _defaultSchedulePostFrame;
+        _schedulePostFrame = schedulePostFrameFn ?? _defaultSchedulePostFrame,
+        _cancelBeforeShow = cancelBeforeShow ?? Platform.isLinux;
 
   static final ProtonVpnNotifier instance = ProtonVpnNotifier();
 
@@ -46,10 +54,13 @@ class ProtonVpnNotifier {
   final BuildContext? Function() _overlayContextProvider;
   final void Function(String line) _log;
   final void Function(VoidCallback callback) _schedulePostFrame;
+  final bool _cancelBeforeShow;
 
   bool _started = false;
   bool _wasConnected = false;
   String? _lastNotifiedServerId;
+  ProtonLogicalServer? _lastConnectedServer;
+  Future<void> _emitQueue = Future<void>.value();
   ({String message, IconData icon})? _pendingToast;
   bool _toastFlushScheduled = false;
 
@@ -105,42 +116,94 @@ class ProtonVpnNotifier {
       if (!_wasConnected) {
         _wasConnected = true;
         _lastNotifiedServerId = serverId;
-        unawaited(_emitNotification(isHotSwap: false, server: server));
+        _lastConnectedServer = server;
+        _enqueueNotification(
+          transition: _VpnTransition.connected,
+          server: server,
+        );
         return;
       }
 
       if (serverId != _lastNotifiedServerId) {
         _lastNotifiedServerId = serverId;
-        unawaited(_emitNotification(isHotSwap: true, server: server));
+        _lastConnectedServer = server;
+        _enqueueNotification(
+          transition: _VpnTransition.serverChanged,
+          server: server,
+        );
+      } else if (server != null) {
+        _lastConnectedServer = server;
       }
       return;
     }
 
-    _wasConnected = false;
     if (state.status == ProtonVpnStatus.disconnected ||
         state.status == ProtonVpnStatus.error) {
-      _lastNotifiedServerId = null;
+      if (_wasConnected) {
+        final previousServer = _lastConnectedServer;
+        _wasConnected = false;
+        _lastNotifiedServerId = null;
+        _lastConnectedServer = null;
+        _enqueueNotification(
+          transition: _VpnTransition.disconnected,
+          server: previousServer,
+        );
+      } else {
+        _lastNotifiedServerId = null;
+        _lastConnectedServer = null;
+      }
     }
   }
 
-  Future<void> _emitNotification({
-    required bool isHotSwap,
+  void _enqueueNotification({
+    required _VpnTransition transition,
+    required ProtonLogicalServer? server,
+  }) {
+    _emitQueue = _emitQueue.then(
+      (_) => _performNotification(transition: transition, server: server),
+    );
+  }
+
+  Future<void> _performNotification({
+    required _VpnTransition transition,
     required ProtonLogicalServer? server,
   }) async {
-    final transition = isHotSwap ? 'server_changed' : 'connected';
+    final transitionLabel = switch (transition) {
+      _VpnTransition.connected => 'connected',
+      _VpnTransition.serverChanged => 'server_changed',
+      _VpnTransition.disconnected => 'disconnected',
+    };
     final serverName = server?.name ?? 'Unknown server';
     final country = server?.exitCountry;
     final location = (country != null && country.isNotEmpty)
         ? '$serverName ($country)'
         : serverName;
 
-    final title = isHotSwap ? 'Proton VPN server changed' : 'Proton VPN connected';
-    final body = server != null ? 'Connected to $location' : 'VPN protection is active';
+    final title = switch (transition) {
+      _VpnTransition.connected => 'Proton VPN connected',
+      _VpnTransition.serverChanged => 'Proton VPN server changed',
+      _VpnTransition.disconnected => 'Proton VPN disconnected',
+    };
+    final body = switch (transition) {
+      _VpnTransition.connected || _VpnTransition.serverChanged =>
+        server != null ? 'Connected to $location' : 'VPN protection is active',
+      _VpnTransition.disconnected =>
+        server != null
+            ? 'Disconnected from $location'
+            : 'VPN protection is off',
+    };
 
-    _log('[ProtonVpnNotifier] transition=$transition server=$serverName');
+    _log('[ProtonVpnNotifier] transition=$transitionLabel server=$serverName');
 
     var shown = false;
     try {
+      // On Linux (KDE Plasma), reusing replaces_id via the same notification ID
+      // silently updates the existing notification instead of popping a fresh
+      // banner. Clearing it first ensures replaces_id=0 on every transition
+      // while keeping at most one VPN notification in history.
+      if (_cancelBeforeShow) {
+        await _notifications.cancel(id: notificationId);
+      }
       shown = await _notifications.show(
         id: notificationId,
         title: title,
@@ -164,16 +227,24 @@ class ProtonVpnNotifier {
       );
     } catch (error) {
       _log(
-        '[ProtonVpnNotifier] os_notification_failed transition=$transition '
+        '[ProtonVpnNotifier] os_notification_failed transition=$transitionLabel '
         'server=$serverName error=${error.runtimeType}',
       );
       shown = false;
     }
 
     if (!shown) {
-      final toastText = isHotSwap
-          ? 'Proton VPN switched to $location'
-          : 'Proton VPN connected — $location';
+      _log(
+        '[ProtonVpnNotifier] os_notification_unavailable '
+        'transition=$transitionLabel server=$serverName',
+      );
+      final toastText = switch (transition) {
+        _VpnTransition.connected => 'Proton VPN connected — $location',
+        _VpnTransition.serverChanged => 'Proton VPN switched to $location',
+        _VpnTransition.disconnected => server != null
+            ? 'Proton VPN disconnected — $location'
+            : 'Proton VPN disconnected',
+      };
       _enqueueToastFallback(toastText);
     }
   }
