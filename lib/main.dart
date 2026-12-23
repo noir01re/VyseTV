@@ -24,6 +24,7 @@ import 'data/party/watch_party.dart' show WatchParty;
 import 'data/app_settings.dart';
 import 'data/net.dart' show EncryptedDns, resetNetClientPool;
 import 'data/playback/stream_proxy.dart' show StreamProxy;
+import 'data/vpn/proton_vpn_notifier.dart' show ProtonVpnNotifier;
 import 'data/vpn/proton_vpn_service.dart' show ProtonVpnService;
 import 'data/catalog/tmdb.dart' show MyList;
 import 'data/catalog/tmdb_key.dart' show TmdbKey;
@@ -113,7 +114,8 @@ Future<void> main() async {
   EncryptedDns.start();
   ProtonVpnService.registerConnectionPoolResetHook(resetNetClientPool);
   ProtonVpnService.registerConnectionPoolResetHook(StreamProxy.instance.resetClientPool);
-  if (!kIsWeb && Platform.isLinux) {
+  if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv) {
+    ProtonVpnNotifier.instance.start();
     unawaited(
       ProtonVpnService.instance.init(allowAutoConnect: true).catchError((Object error, StackTrace stackTrace) {
         debugPrint('Proton VPN init failed: $error');

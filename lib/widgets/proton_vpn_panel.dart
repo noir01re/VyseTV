@@ -5,16 +5,23 @@ import 'package:flutter/material.dart';
 import '../core/layout.dart';
 import '../core/theme.dart';
 import '../data/vpn/proton_models.dart';
+import '../data/vpn/proton_speedtest.dart';
 import '../data/vpn/proton_vpn_service.dart';
+import 'proton_speedtest_dialog.dart';
 
 const _vpnGreen = Color(0xFF3DDC97);
 const _vpnError = Color(0xFFF26B6B);
 
 /// Settings → Playback → Network panel for Proton VPN (Linux desktop only).
 class ProtonVpnPanel extends StatefulWidget {
-  const ProtonVpnPanel({super.key, this.service});
+  const ProtonVpnPanel({
+    super.key,
+    this.service,
+    this.speedtestService,
+  });
 
   final ProtonVpnService? service;
+  final ProtonSpeedtestService? speedtestService;
 
   @override
   State<ProtonVpnPanel> createState() => _ProtonVpnPanelState();
@@ -31,6 +38,14 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
     await showDialog<bool>(
       context: context,
       builder: (_) => _ProtonLoginDialog(service: _vpn),
+    );
+  }
+
+  Future<void> _openSpeedtest() async {
+    await ProtonSpeedtestDialog.show(
+      context,
+      speedtestService: widget.speedtestService,
+      vpnService: _vpn,
     );
   }
 
@@ -119,6 +134,7 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
             _buildAutoConnectRow(context, state),
             _buildServerRow(context, state),
           ],
+          _buildSpeedtestRow(context, state),
         ];
 
         return Padding(
@@ -253,6 +269,29 @@ class _ProtonVpnPanelState extends State<ProtonVpnPanel> {
         onChanged: (on) {
           unawaited(on ? _vpn.connect() : _vpn.disconnect());
         },
+      ),
+    );
+  }
+
+  Widget _buildSpeedtestRow(BuildContext context, ProtonVpnState state) {
+    return _PanelRow(
+      leading: Icon(
+        Icons.speed_rounded,
+        color: state.isConnected ? _vpnGreen : VyseColors.textDim,
+        size: 22,
+      ),
+      title: 'Test connection',
+      subtitle: state.isConnected
+          ? 'Verify exit IP, latency, and download speed via Proton VPN.'
+          : 'Run a direct baseline check or compare after connecting.',
+      trailing: OutlinedButton.icon(
+        onPressed: _openSpeedtest,
+        icon: const Icon(Icons.speed_rounded, size: 16),
+        label: const Text('Run test'),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: VyseColors.text,
+          side: BorderSide(color: VyseColors.stroke),
+        ),
       ),
     );
   }
@@ -934,6 +973,84 @@ class ProtonVpnQuickToggle extends StatelessWidget {
                       duration: Duration(milliseconds: open ? 200 : 80),
                       child: Text(
                         label,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.clip,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: color,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Dedicated quick speedtest button for the desktop shell rail.
+/// Enabled whether Proton VPN is Off (direct baseline) or On.
+class ProtonSpeedtestButton extends StatelessWidget {
+  const ProtonSpeedtestButton({
+    super.key,
+    this.service,
+    this.speedtestService,
+    this.open = false,
+  });
+
+  final ProtonVpnService? service;
+  final ProtonSpeedtestService? speedtestService;
+  final bool open;
+
+  @override
+  Widget build(BuildContext context) {
+    final vpn = service ?? ProtonVpnService.instance;
+    return ListenableBuilder(
+      listenable: vpn,
+      builder: (context, _) {
+        final state = vpn.state;
+        final color = state.isConnected ? _vpnGreen : VyseColors.textDim;
+        final tooltip = state.isConnected
+            ? 'Speed test (Via Proton)'
+            : 'Speed test (Direct baseline)';
+
+        return Tooltip(
+          message: tooltip,
+          child: InkWell(
+            onTap: () => unawaited(
+              ProtonSpeedtestDialog.show(
+                context,
+                speedtestService: speedtestService,
+                vpnService: vpn,
+              ),
+            ),
+            borderRadius: BorderRadius.circular(14),
+            child: SizedBox(
+              height: 44,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: Layout.railCollapsed,
+                    child: Center(
+                      child: Icon(
+                        Icons.speed_rounded,
+                        color: color,
+                        size: 22,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: AnimatedOpacity(
+                      opacity: open ? 1 : 0,
+                      duration: Duration(milliseconds: open ? 200 : 80),
+                      child: Text(
+                        'Speed test',
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.clip,

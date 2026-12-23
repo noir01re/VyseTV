@@ -977,7 +977,13 @@ class _SideRailState extends State<SideRail> {
             if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
+                    ProtonSpeedtestButton(open: _open),
+                  ],
+                ),
               ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),
@@ -1052,7 +1058,13 @@ class _SideRailState extends State<SideRail> {
             if (!kIsWeb && Platform.isLinux && !LinuxTv.isTv)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ProtonVpnQuickToggle(open: _open, onOpenSettings: widget.onProfile),
+                    ProtonSpeedtestButton(open: _open),
+                  ],
+                ),
               ),
             _RailProfile(open: _open, onTap: widget.onProfile, focusNode: widget.focusNodeFor?.call('profile')),
             const SizedBox(height: 20),

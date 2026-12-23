@@ -13,6 +13,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/platform/apple_tv.dart';
 import '../../core/platform/tizen_tv.dart';
 import '../../core/platform/webos.dart';
+import '../notifications/local_notifications.dart';
 import 'voice_lg.dart';
 import '../account/account.dart';
 import '../app_settings.dart';
@@ -49,8 +50,6 @@ class PartyMutes {
 /// for a message when you're not looking at the app; and the unread count as a red badge on the
 /// taskbar button, like Discord. Nothing for muted people, or while you're on Do not disturb.
 class PartyAlerts {
-  static final _notes = FlutterLocalNotificationsPlugin();
-  static bool _notesReady = false;
   static const _taskbar = MethodChannel('vyse/taskbar');
   static final _players = <PartySound, ap.AudioPlayer>{};
 
@@ -177,7 +176,7 @@ class PartyAlerts {
       return;
     }
     // Android's notification plays the same sound itself (and respects silent mode)
-    if (!_android || !_notesReady) play(PartySound.message);
+    if (!_android || !LocalNotifications.instance.isReady) play(PartySound.message);
     _notified.add(m.sender);
     await _notify(m.sender.hashCode & 0x7fffffff, who, m.body, 'dm:${m.sender}');
     _flash();
@@ -191,7 +190,7 @@ class PartyAlerts {
       play(PartySound.message);
       return;
     }
-    if (!_android || !_notesReady) play(PartySound.message);
+    if (!_android || !LocalNotifications.instance.isReady) play(PartySound.message);
     final room = Rooms.mine.value?.name ?? 'your room';
     await _notify('room'.hashCode & 0x7fffffff, '${m.name} in $room', m.body, 'room');
     _flash();
@@ -210,7 +209,7 @@ class PartyAlerts {
       play(PartySound.message);
       return;
     }
-    if (!_android || !_notesReady) play(PartySound.message);
+    if (!_android || !LocalNotifications.instance.isReady) play(PartySound.message);
     await _notify('lounge:${n.placeId}'.hashCode & 0x7fffffff, '${m.name} replied in ${n.placeName}', m.body, 'lounge:${n.placeId}');
     _flash();
   }
@@ -218,28 +217,23 @@ class PartyAlerts {
   static Future<void> _initNotifications() async {
     // (a TV app can put up no notification: the in-app pop-up is all there is)
     if (LinuxTv.isTv || AppleTv.isTv) return;
+    final notes = LocalNotifications.instance;
+    notes.setOnDidReceiveNotificationResponse((r) => _open(r.payload));
+    final ready = await notes.initialize();
+    if (!ready) {
+      // no notifications on this system: sounds and the in-app pop-up still work
+      return;
+    }
     try {
-      await _notes.initialize(
-        settings: const InitializationSettings(
-          android: AndroidInitializationSettings('ic_notification'),
-          windows: WindowsInitializationSettings(appName: 'VyseTV', appUserModelId: 'Vyse.VyseTV', guid: '6f1d3c2a-8b4e-4f7a-9c5d-2e8b1a7f3d64'),
-          iOS: DarwinInitializationSettings(requestAlertPermission: false, requestBadgePermission: false, requestSoundPermission: false),
-          macOS: DarwinInitializationSettings(requestAlertPermission: false, requestBadgePermission: false, requestSoundPermission: false),
-          // Linux: without this the plugin refuses to start and there are no notifications at all
-          linux: LinuxInitializationSettings(defaultActionName: 'Open'),
-        ),
-        onDidReceiveNotificationResponse: (r) => _open(r.payload),
-      );
-      _notesReady = true;
       if (_android && Account.signedIn) {
-        await _notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
+        await notes.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
       }
       // iPhone, iPad and Mac show nothing until asked once (the same moment Android asks)
       if (!kIsWeb && Account.signedIn) {
         if (defaultTargetPlatform == TargetPlatform.iOS) {
-          await _notes.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true);
+          await notes.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true);
         } else if (defaultTargetPlatform == TargetPlatform.macOS) {
-          await _notes.resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true);
+          await notes.resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true);
         }
       }
     } catch (_) {
@@ -248,31 +242,29 @@ class PartyAlerts {
   }
 
   static Future<void> _notify(int id, String title, String body, String payload) async {
-    if (!_notesReady) return;
-    try {
-      await _notes.show(
-        id: id,
-        title: title,
-        body: body.replaceAll('\n', ' '),
-        payload: payload,
-        notificationDetails: NotificationDetails(
-          android: const AndroidNotificationDetails(
-            'vyse_messages',
-            'Messages',
-            channelDescription: 'Direct messages and room chat in Party',
-            importance: Importance.high,
-            priority: Priority.high,
-            icon: 'ic_notification',
-            color: Color(0xFF7C5CFF),
-            sound: RawResourceAndroidNotificationSound('vyse_message'),
-            category: AndroidNotificationCategory.message,
-          ),
-          windows: WindowsNotificationDetails(audio: WindowsNotificationAudio.silent()),
-          iOS: const DarwinNotificationDetails(presentSound: false),
-          macOS: const DarwinNotificationDetails(presentSound: false),
+    if (!LocalNotifications.instance.isReady) return;
+    await LocalNotifications.instance.show(
+      id: id,
+      title: title,
+      body: body.replaceAll('\n', ' '),
+      payload: payload,
+      notificationDetails: NotificationDetails(
+        android: const AndroidNotificationDetails(
+          'vyse_messages',
+          'Messages',
+          channelDescription: 'Direct messages and room chat in Party',
+          importance: Importance.high,
+          priority: Priority.high,
+          icon: 'ic_notification',
+          color: Color(0xFF7C5CFF),
+          sound: RawResourceAndroidNotificationSound('vyse_message'),
+          category: AndroidNotificationCategory.message,
         ),
-      );
-    } catch (_) {}
+        windows: WindowsNotificationDetails(audio: WindowsNotificationAudio.silent()),
+        iOS: const DarwinNotificationDetails(presentSound: false),
+        macOS: const DarwinNotificationDetails(presentSound: false),
+      ),
+    );
   }
 
   static Future<void> _open(String? payload) async {
@@ -305,7 +297,7 @@ class PartyAlerts {
     // read conversations take their notification with them
     for (final t in Dms.threads.value) {
       if (t.unread == 0 && _notified.remove(t.partner.id)) {
-        _notes.cancel(id: t.partner.id.hashCode & 0x7fffffff).catchError((Object _) {});
+        LocalNotifications.instance.cancel(id: t.partner.id.hashCode & 0x7fffffff).catchError((Object _) {});
       }
     }
     _setBadge(unread);

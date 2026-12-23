@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vyse_tv/data/vpn/proton_models.dart';
+import 'package:vyse_tv/data/vpn/proton_speedtest.dart';
 import 'package:vyse_tv/data/vpn/proton_vpn_service.dart';
+import 'package:vyse_tv/widgets/proton_speedtest_dialog.dart';
 import 'package:vyse_tv/widgets/proton_vpn_panel.dart';
 
 class _FakeProtonVpnService extends ProtonVpnService {
@@ -435,4 +437,104 @@ void main() {
     await tester.pump();
     expect(service.changeServerCalls, 1);
   });
+
+  testWidgets('ProtonVpnPanel Test connection row opens ProtonSpeedtestDialog',
+      (tester) async {
+    final vpn = _FakeProtonVpnService(
+      const ProtonVpnState(
+        isAuthenticated: true,
+        status: ProtonVpnStatus.disconnected,
+        servers: [_sampleServer, _secondServer],
+      ),
+    );
+    final speedtest = _NoopSpeedtestService(vpn);
+    addTearDown(vpn.dispose);
+    addTearDown(speedtest.dispose);
+
+    await tester.pumpWidget(
+      _wrap(ProtonVpnPanel(service: vpn, speedtestService: speedtest)),
+    );
+
+    expect(find.text('Test connection'), findsOneWidget);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Run test'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ProtonSpeedtestDialog), findsOneWidget);
+    expect(find.text('Connection test'), findsOneWidget);
+    expect(find.text('Direct (VPN Off)'), findsOneWidget);
+  });
+
+  testWidgets('ProtonSpeedtestButton is enabled when VPN is Off and On',
+      (tester) async {
+    final vpn = _FakeProtonVpnService(
+      const ProtonVpnState(
+        isAuthenticated: true,
+        status: ProtonVpnStatus.disconnected,
+        servers: [_sampleServer, _secondServer],
+      ),
+    );
+    final speedtest = _NoopSpeedtestService(vpn);
+    addTearDown(vpn.dispose);
+    addTearDown(speedtest.dispose);
+
+    await tester.pumpWidget(
+      _wrap(
+        ProtonSpeedtestButton(
+          service: vpn,
+          speedtestService: speedtest,
+          open: true,
+        ),
+      ),
+    );
+
+    expect(find.text('Speed test'), findsOneWidget);
+    expect(find.byIcon(Icons.speed_rounded), findsOneWidget);
+
+    // Works when VPN is Off.
+    await tester.tap(find.byType(InkWell));
+    await tester.pumpAndSettle();
+    expect(find.byType(ProtonSpeedtestDialog), findsOneWidget);
+    expect(find.text('Direct (VPN Off)'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Close'));
+    await tester.pumpAndSettle();
+
+    // Works when VPN is On.
+    vpn.setStateForTest(
+      vpn.state.copyWith(
+        status: ProtonVpnStatus.connected,
+        localEndpoint: 'http://127.0.0.1:8888',
+        activeServer: _sampleServer,
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byType(InkWell));
+    await tester.pumpAndSettle();
+    expect(find.byType(ProtonSpeedtestDialog), findsOneWidget);
+    expect(find.text('Via Proton'), findsOneWidget);
+  });
+}
+
+class _NoopSpeedtestService extends ProtonSpeedtestService {
+  _NoopSpeedtestService(ProtonVpnService vpnService)
+      : super(vpnService: vpnService);
+
+  @override
+  bool get isRunning => false;
+
+  @override
+  ProtonSpeedtestProgress get progress => const ProtonSpeedtestProgress();
+
+  @override
+  ProtonSpeedtestResult? get lastResult => null;
+
+  @override
+  Future<ProtonSpeedtestResult> run({
+    void Function(ProtonSpeedtestProgress progress)? onProgress,
+  }) async {
+    throw const ProtonSpeedtestException('Not implemented in panel test');
+  }
+
+  @override
+  void cancel() {}
 }
