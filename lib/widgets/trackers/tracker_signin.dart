@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/platform/platform_detector.dart' show PlatformDetector;
 import '../../core/platform/tizen_tv.dart';
 import '../../core/theme.dart';
 import '../../data/trackers/loopback_auth.dart';
@@ -17,12 +18,15 @@ import 'import_dialog.dart';
 
 // (An LG TV says it is Linux, and has no browser that comes back to the app: it signs in as a phone does.)
 bool get _desktop => !kIsWeb && !LinuxTv.isTv && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+bool get _androidPhone => !kIsWeb && Platform.isAndroid && !PlatformDetector.isTV();
 
-/// Connects AniList. On a computer it signs in through the browser and comes back
-/// by itself; AniList can also take a pasted token (the only way on phones for now).
+/// Connects AniList. On a computer or an Android phone/tablet (when configured) it signs in
+/// through the browser and comes back by itself; AniList can also take a pasted token.
 Future<void> connectTracker(BuildContext context, TrackerId id) async {
   if (id == TrackerId.simkl || id == TrackerId.trakt) return _connectByCode(context, id);
-  final browser = _desktop && TrackerKeys.anilistClientId.isNotEmpty;
+  final browser =
+      (_desktop && TrackerKeys.anilistClientId.isNotEmpty) ||
+      (_androidPhone && TrackerKeys.anilistAndroidClientId.isNotEmpty);
   final paste = id == TrackerId.anilist && TrackerKeys.anilistPinClientId.isNotEmpty;
   if (!browser && !paste) {
     showToast(

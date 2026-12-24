@@ -55,6 +55,12 @@
                 <!-- the TV launcher's row of apps, with the banner -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="vysetv" android:host="anilist"/>
+            </intent-filter>
         </activity>
         <!-- Party voice in the background (flutter_foreground_task; the name must stay as is) -->
         <service

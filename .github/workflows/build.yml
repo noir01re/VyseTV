@@ -421,7 +421,15 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: flutter build apk --release --split-per-abi
+          ANILIST_ANDROID_CLIENT_ID: ${{ vars.ANILIST_ANDROID_CLIENT_ID }}
+        run: |
+          DART_DEFINES=()
+          if [ -n "$ANILIST_ANDROID_CLIENT_ID" ]; then
+            DART_DEFINES+=("--dart-define=ANILIST_ANDROID_CLIENT_ID=$ANILIST_ANDROID_CLIENT_ID")
+          else
+            echo "No ANILIST_ANDROID_CLIENT_ID variable; Android AniList browser sign-in stays disabled."
+          fi
+          flutter build apk --release --split-per-abi "${DART_DEFINES[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: vysetv-android

@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/logs/app_logger.dart';
+import '../../core/platform/platform_detector.dart' show PlatformDetector;
 import '../anime/anilist.dart' show Anime;
 import '../app_settings.dart';
 import '../catalog/tmdb.dart' show Media, MyList;
 import '../playback/watch_progress.dart';
+import 'android_oauth_callback.dart';
 import 'anilist_tracker.dart';
 import 'library_import.dart';
 import 'loopback_auth.dart';
@@ -92,8 +96,23 @@ class TrackerHub {
   static Timer? _timer;
   static bool _pumping = false;
 
+  static bool get _isDesktop => !kIsWeb && PlatformDetector.isDesktopOS();
+  static bool get _isAndroidPhoneOrTablet => !kIsWeb && Platform.isAndroid && !PlatformDetector.isTV();
+
+  static String _anilistClientId() {
+    if (_isDesktop) {
+      return TrackerKeys.anilistClientId.isNotEmpty
+          ? TrackerKeys.anilistClientId
+          : TrackerKeys.anilistPinClientId;
+    }
+    if (_isAndroidPhoneOrTablet && TrackerKeys.anilistAndroidClientId.isNotEmpty) {
+      return TrackerKeys.anilistAndroidClientId;
+    }
+    return TrackerKeys.anilistPinClientId;
+  }
+
   static String _clientId(TrackerId id) => switch (id) {
-    TrackerId.anilist => TrackerKeys.anilistClientId.isNotEmpty ? TrackerKeys.anilistClientId : TrackerKeys.anilistPinClientId,
+    TrackerId.anilist => _anilistClientId(),
     TrackerId.simkl => TrackerKeys.simklClientId,
     TrackerId.trakt => TrackerKeys.traktClientId,
   };
@@ -608,6 +627,24 @@ class TrackerHub {
 
   /// Signs in to AniList in the browser; it comes back to the app by itself. Returns the name.
   static Future<String> connectAniList() async {
+    if (_isAndroidPhoneOrTablet && TrackerKeys.anilistAndroidClientId.isNotEmpty) {
+      final cid = TrackerKeys.anilistAndroidClientId;
+      final waiter = AndroidOAuthCallback.instance.start();
+      try {
+        await _open(AniListTracker.authorizeUrl(cid));
+      } catch (_) {
+        unawaited(waiter.then((_) {}, onError: (Object _) {}));
+        AndroidOAuthCallback.instance.cancel();
+        rethrow;
+      }
+      try {
+        final token = await waiter;
+        if (token.isEmpty) throw const LoopbackException("AniList didn't send a sign-in back");
+        return await _connected(TrackerId.anilist, await AniListTracker.finishSignIn(token, cid));
+      } on OAuthCallbackException catch (e) {
+        throw LoopbackException(e.message);
+      }
+    }
     final cid = TrackerKeys.anilistClientId;
     final q = await LoopbackAuth.start('anilist', fragment: true, openBrowser: () => _open(AniListTracker.authorizeUrl(cid)));
     final token = q['access_token'];
@@ -659,7 +696,10 @@ class TrackerHub {
   }
 
   /// Stops a browser sign-in that's waiting.
-  static void cancelSignIn() => LoopbackAuth.cancel();
+  static void cancelSignIn() {
+    LoopbackAuth.cancel();
+    AndroidOAuthCallback.instance.cancel();
+  }
 
   /// Forgets the sign-in on this device and drops its waiting updates. Simkl's and Trakt's are
   /// ended on their side too; AniList has no way to do that from an app (it

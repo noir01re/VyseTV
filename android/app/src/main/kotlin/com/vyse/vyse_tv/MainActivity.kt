@@ -74,6 +74,10 @@ class MainActivity : FlutterActivity() {
   // Voice search (lib/widgets/voice_search.dart): the answer waiting for Android's "Speak now"
   private var pendingVoice: MethodChannel.Result? = null
 
+  // Native Android AniList OAuth callback bridge (lib/data/trackers/android_oauth_callback.dart)
+  private var pendingOAuthUri: String? = null
+  private var oauthChannel: MethodChannel? = null
+
   private fun speechIntent(prompt: String?): Intent =
     Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
       .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -88,7 +92,41 @@ class MainActivity : FlutterActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     alive++
     super.onCreate(savedInstanceState)
+    captureOAuthIntent(intent, forwardIfAttached = false)
     if (TvDetection.isTv(this)) installTextEditorProxy()
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    captureOAuthIntent(intent, forwardIfAttached = true)
+    setIntent(intent)
+  }
+
+  private fun captureOAuthIntent(intent: Intent?, forwardIfAttached: Boolean) {
+    if (intent?.action != Intent.ACTION_VIEW) return
+    val data = intent.data ?: return
+    val scheme = data.scheme
+    val host = data.host
+    if (scheme != OAUTH_SCHEME || host != OAUTH_HOST) return
+
+    val uriString = data.toString()
+    val hasFragment = !data.encodedFragment.isNullOrEmpty()
+    val hasQuery = !data.encodedQuery.isNullOrEmpty()
+    // Clear intent data immediately so rotation or Recents cannot replay it.
+    intent.data = null
+
+    Log.d(
+      OAUTH_LOG_TAG,
+      "callback_received scheme=$scheme host=$host has_fragment=$hasFragment has_query=$hasQuery"
+    )
+
+    val channel = oauthChannel
+    if (forwardIfAttached && channel != null) {
+      pendingOAuthUri = null
+      channel.invokeMethod("onUri", uriString)
+    } else {
+      pendingOAuthUri = uriString
+    }
   }
 
   // ── Music and audiobooks after the app's screen is closed (phones and tablets) ──
@@ -445,6 +483,19 @@ class MainActivity : FlutterActivity() {
     // VyseTV: music and audiobooks in the media notification and on the lock screen (phones)
     NowPlayingBridge.attach(flutterEngine.dartExecutor.binaryMessenger, this)
 
+    // VyseTV: Android AniList OAuth callback bridge (vysetv://anilist)
+    oauthChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, OAUTH_CHANNEL).also { channel ->
+      channel.setMethodCallHandler { call, result ->
+        if (call.method == "consumeInitialUri") {
+          val uri = pendingOAuthUri
+          pendingOAuthUri = null
+          result.success(uri)
+        } else {
+          result.notImplemented()
+        }
+      }
+    }
+
     // VyseTV: game controllers (see dispatchGenericMotionEvent). The app says whether its
     // setting has them on, at its start and whenever that changes.
     gamepadChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vyse/gamepad").also { channel ->
@@ -752,6 +803,11 @@ class MainActivity : FlutterActivity() {
     }
 
     private const val TAG = "VyseMainActivity"
+
+    private const val OAUTH_CHANNEL = "vyse/oauth_callback"
+    private const val OAUTH_SCHEME = "vysetv"
+    private const val OAUTH_HOST = "anilist"
+    private const val OAUTH_LOG_TAG = "VyseOAuth"
 
     private const val VOICE_REQUEST = 7301
 

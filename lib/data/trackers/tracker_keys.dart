@@ -12,6 +12,16 @@ class TrackerKeys {
   /// Redirect URL: http://127.0.0.1:47853/anilist
   static const anilistClientId = '56650';
 
+  /// AniList Android (phones & tablets): anilist.co/settings/developer → Create New Application.
+  /// Redirect URL (must match exactly): vysetv://anilist
+  ///
+  /// Supplied at build time via `--dart-define=ANILIST_ANDROID_CLIENT_ID=<id>`.
+  /// Leave empty to keep Android sign-in unconfigured (or fall back to [anilistPinClientId]).
+  static const String anilistAndroidClientId = String.fromEnvironment(
+    'ANILIST_ANDROID_CLIENT_ID',
+    defaultValue: '',
+  );
+
   /// Optional second AniList application whose Redirect URL is
   /// https://anilist.co/api/v2/oauth/pin. It lets people paste a token instead of coming back
   /// through the browser (phones for now, or a computer whose browser can't reach the app).
