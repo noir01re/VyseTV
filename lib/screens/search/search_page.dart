@@ -97,11 +97,21 @@ class _SearchPageState extends State<SearchPage> {
       if (now != before && now.length - before.length > 8 && PastedLink.parse(before) == null) _open(link);
       return;
     }
-    setState(() {}); // clear button + spinner
     _debounce?.cancel();
+    if (now.isEmpty) {
+      _remember?.cancel();
+      setState(() => _query = '');
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+      return;
+    }
+    setState(() {}); // clear button + spinner
+    if (now.length < 2) {
+      _remember?.cancel();
+      return;
+    }
     _debounce = Timer(const Duration(milliseconds: 320), () {
       final q = _text.text.trim();
-      if (q == _query) return;
+      if (q == _query || q.length < 2) return;
       setState(() => _query = q);
       if (_scroll.hasClients) _scroll.jumpTo(0);
       // Settled on something for a moment: remember it.
@@ -178,7 +188,7 @@ class _SearchPageState extends State<SearchPage> {
                       child: _SearchBar(
                         controller: _text,
                         focus: _focus,
-                        busy: _link == null && _typing && _text.text.trim().isNotEmpty,
+                        busy: _link == null && _typing && _text.text.trim().length >= 2,
                         onClear: _clear,
                         onSubmit: _searchFor,
                       ),
@@ -960,36 +970,71 @@ class _Results extends StatefulWidget {
 
 typedef _Found = (List<Media>, List<Media>, List<Person>, List<Studio>, List<(String, List<Media>)>);
 
+final _searchCache = <String, ({DateTime at, _Found value})>{};
+const _searchCacheLimit = 20;
+const _searchCacheTtl = Duration(seconds: 60);
+
+String _searchCacheKey(String query) =>
+    '${query.trim().toLowerCase()}|${Addons.tmdbOn}|${MetaAddons.searchable}';
+
+_Found? _readSearchCache(String key) {
+  final hit = _searchCache[key];
+  if (hit == null) return null;
+  if (DateTime.now().difference(hit.at) > _searchCacheTtl) {
+    _searchCache.remove(key);
+    return null;
+  }
+  _searchCache.remove(key);
+  _searchCache[key] = hit;
+  return hit.value;
+}
+
+void _writeSearchCache(String key, _Found value) {
+  _searchCache.remove(key);
+  _searchCache[key] = (at: DateTime.now(), value: value);
+  while (_searchCache.length > _searchCacheLimit) {
+    _searchCache.remove(_searchCache.keys.first);
+  }
+}
+
 class _ResultsState extends State<_Results> {
-  late Future<_Found> _all = _load();
+  _Found? _data;
+  Object? _error;
+  int _gen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  void _start({bool force = false}) {
+    final q = widget.query;
+    final key = _searchCacheKey(q);
+    if (!force) {
+      final cached = _readSearchCache(key);
+      if (cached != null) {
+        _data = cached;
+        _error = null;
+        return;
+      }
+    }
+    _data = null;
+    _error = null;
+    final gen = ++_gen;
+    _load(q, key, gen);
+  }
 
   /// TMDB's films, shows, people and studios (while TMDB is on), with what your addons' catalogs
   /// found merged in: their films and shows into TMDB's rows, other kinds (anime, channels…) in
   /// rows of their own. A title both found comes once, as TMDB's.
-  Future<_Found> _load() async {
-    final feed = HomeFeed.instance;
-    final q = widget.query;
-    final tmdb = Addons.tmdbOn
-        ? (
-            feed.searchMedia(q, tv: false),
-            feed.searchMedia(q, tv: true),
-            feed.searchPeople(q),
-            // A studio lookup failing shouldn't sink the whole search.
-            feed.searchStudios(q).catchError((Object _) => <Studio>[]),
-          ).wait
-        : null;
-    final addons = MetaAddons.searchable ? MetaAddons.search(q) : Future.value(const <(String, Media)>[]);
-    var (movies, shows, people, studios) = (const <Media>[], const <Media>[], const <Person>[], const <Studio>[]);
-    Object? failed;
-    if (tmdb != null) {
-      try {
-        (movies, shows, people, studios) = await tmdb;
-      } catch (e) {
-        failed = e;
-      }
-    }
-    final found = await addons;
-    if (failed != null && found.isEmpty) throw failed;
+  _Found _merge(
+    List<Media> movies,
+    List<Media> shows,
+    List<Person> people,
+    List<Studio> studios,
+    List<(String, Media)> found,
+  ) {
     if (found.isEmpty) return (movies, shows, people, studios, const <(String, List<Media>)>[]);
 
     String norm(Media m) => '${m.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '')}|${m.year ?? ''}|${m.isTv}';
@@ -1021,6 +1066,77 @@ class _ResultsState extends State<_Results> {
     );
   }
 
+  Future<void> _load(String q, String cacheKey, int gen) async {
+    final feed = HomeFeed.instance;
+    final tmdbOn = Addons.tmdbOn;
+    final addonsOn = MetaAddons.searchable;
+    if (!tmdbOn && !addonsOn) {
+      if (!mounted || gen != _gen) return;
+      setState(() {
+        _data = (const <Media>[], const <Media>[], const <Person>[], const <Studio>[], const <(String, List<Media>)>[]);
+        _error = null;
+      });
+      return;
+    }
+
+    final tmdb = tmdbOn
+        ? (
+            feed.searchMedia(q, tv: false),
+            feed.searchMedia(q, tv: true),
+            feed.searchPeople(q),
+            // A studio lookup failing shouldn't sink the whole search.
+            feed.searchStudios(q).catchError((Object _) => <Studio>[]),
+          ).wait
+        : null;
+    var addonsFailed = false;
+    final addons = addonsOn
+        ? MetaAddons.search(q)
+            .timeout(const Duration(seconds: 4), onTimeout: () {
+              addonsFailed = true;
+              return const <(String, Media)>[];
+            })
+            .catchError((Object _) {
+              addonsFailed = true;
+              return const <(String, Media)>[];
+            })
+        : Future.value(const <(String, Media)>[]);
+
+    var (movies, shows, people, studios) = (const <Media>[], const <Media>[], const <Person>[], const <Studio>[]);
+    Object? failed;
+    if (tmdb != null) {
+      try {
+        (movies, shows, people, studios) = await tmdb;
+        if (!mounted || gen != _gen) return;
+        setState(() {
+          _data = (movies, shows, people, studios, const <(String, List<Media>)>[]);
+          _error = null;
+        });
+      } catch (e) {
+        failed = e;
+      }
+    }
+
+    final found = await addons;
+    if (!mounted || gen != _gen) return;
+    if (failed != null && found.isEmpty) {
+      setState(() {
+        _data = null;
+        _error = failed;
+      });
+      return;
+    }
+
+    final merged = _merge(movies, shows, people, studios, found);
+    if (failed == null && !addonsFailed) {
+      _writeSearchCache(cacheKey, merged);
+    }
+    if (tmdb != null && failed == null && found.isEmpty) return;
+    setState(() {
+      _data = merged;
+      _error = null;
+    });
+  }
+
   /// Most popular title among the closest matches from both catalogues.
   Media? _topResult(List<Media> movies, List<Media> shows, [List<Media> others = const []]) {
     final q = widget.query.toLowerCase();
@@ -1050,102 +1166,98 @@ class _ResultsState extends State<_Results> {
       FormFactor.desktop => (MediaQuery.sizeOf(context).width * .1).clamp(140.0, 184.0),
     };
 
-    return FutureBuilder<_Found>(
-      future: _all,
-      builder: (context, snap) {
-        if (snap.hasError) {
-          return _Empty(
-            icon: Icons.wifi_off_rounded,
-            title: "Couldn't reach TMDB",
-            body: 'Check your connection and try again.',
-            action: ('Retry', () => setState(() { _all = _load(); })),
-          );
-        }
-        if (!snap.hasData) return _ResultsSkeleton(posterW: posterW);
+    if (_error != null) {
+      return _Empty(
+        icon: Icons.wifi_off_rounded,
+        title: "Couldn't reach TMDB",
+        body: 'Check your connection and try again.',
+        action: ('Retry', () => setState(() => _start(force: true))),
+      );
+    }
+    final data = _data;
+    if (data == null) return _ResultsSkeleton(posterW: posterW);
 
-        // TMDB off, and none of your addons takes a search
-        if (!Addons.tmdbOn && !MetaAddons.searchable) {
-          return const _Empty(
-            icon: Icons.extension_outlined,
-            title: 'Nothing to search',
-            body: 'TMDB is off and none of your metadata addons can search. Turn one on in Settings > Addons.',
-          );
-        }
-        final (movies, shows, rawPeople, studios, others) = snap.data!;
-        // TMDB lists every name-match; lead with recognisable faces.
-        final people = [...rawPeople]..sort((a, b) {
-            final photo = (b.photo != null ? 1 : 0) - (a.photo != null ? 1 : 0);
-            return photo != 0 ? photo : b.popularity.compareTo(a.popularity);
-          });
-        if (movies.isEmpty && shows.isEmpty && people.isEmpty && studios.isEmpty && others.isEmpty) {
-          return _Empty(
-            icon: Icons.search_off_rounded,
-            title: 'No results for "${widget.query}"',
-            body: 'Check the spelling, or try a shorter title.',
-          );
-        }
+    // TMDB off, and none of your addons takes a search
+    if (!Addons.tmdbOn && !MetaAddons.searchable) {
+      return const _Empty(
+        icon: Icons.extension_outlined,
+        title: 'Nothing to search',
+        body: 'TMDB is off and none of your metadata addons can search. Turn one on in Settings > Addons.',
+      );
+    }
+    final (movies, shows, rawPeople, studios, others) = data;
+    // TMDB lists every name-match; lead with recognisable faces.
+    final people = [...rawPeople]..sort((a, b) {
+        final photo = (b.photo != null ? 1 : 0) - (a.photo != null ? 1 : 0);
+        return photo != 0 ? photo : b.popularity.compareTo(a.popularity);
+      });
+    if (movies.isEmpty && shows.isEmpty && people.isEmpty && studios.isEmpty && others.isEmpty) {
+      return _Empty(
+        icon: Icons.search_off_rounded,
+        title: 'No results for "${widget.query}"',
+        body: 'Check the spelling, or try a shorter title.',
+      );
+    }
 
-        final top = _topResult(movies, shows, [for (final o in others) ...o.$2]);
-        List<Media> withPosters(List<Media> l) => l.where((m) => m.posterPath != null && m != top).toList();
-        final q = widget.query;
+    final top = _topResult(movies, shows, [for (final o in others) ...o.$2]);
+    List<Media> withPosters(List<Media> l) => l.where((m) => m.posterPath != null && m != top).toList();
+    final q = widget.query;
 
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (top != null)
-            Padding(
-              padding: EdgeInsets.fromLTRB(inset, 0, right, phone ? 26 : 36),
-              child: FadeSlideIn(offset: 16, child: _TopResult(media: top)),
-            ),
-          if (withPosters(movies).isNotEmpty)
-            Shelf<Media>(
-              key: ValueKey('movies/$q'),
-              title: 'Movies',
-              load: () async => withPosters(movies),
-              itemWidth: posterW,
-              itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context) : 38),
-              itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/movies/${m.key}'),
-            ),
-          if (withPosters(shows).isNotEmpty)
-            Shelf<Media>(
-              key: ValueKey('shows/$q'),
-              title: 'TV Shows',
-              load: () async => withPosters(shows),
-              itemWidth: posterW,
-              itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context) : 38),
-              itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/shows/${m.key}'),
-            ),
-          // what your addons found that is neither a film nor a show: anime, channels…
-          for (final (kind, list) in others)
-            if (withPosters(list).isNotEmpty)
-              Shelf<Media>(
-                key: ValueKey('$kind/$q'),
-                title: kind,
-                load: () async => withPosters(list),
-                itemWidth: posterW,
-                itemHeight: posterW * 1.5 + 38,
-                itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/$kind/${m.key}'),
-              ),
-          if (people.isNotEmpty)
-            Shelf<Person>(
-              key: ValueKey('people/$q'),
-              title: 'People',
-              load: () async => people,
-              itemWidth: tv ? 124 : 108,
-              itemHeight: tv ? 124 * 1.5 + TvCard.textHeight(context, subtitle: true) : 150,
-              spacing: tv ? tvRowGap : 8,
-              itemBuilder: (_, p, _) => _PersonTile(person: p, onPick: widget.onPick),
-            ),
-          if (studios.isNotEmpty)
-            Shelf<Studio>(
-              key: ValueKey('studios/$q'),
-              title: 'Studios & Networks',
-              load: () async => studios,
-              itemWidth: phone ? 150 : 180,
-              itemHeight: (phone ? 150 : 180) * .56 + 40,
-              itemBuilder: (_, s, _) => StudioTile(studio: s),
-            ),
-        ]);
-      },
-    );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (top != null)
+        Padding(
+          padding: EdgeInsets.fromLTRB(inset, 0, right, phone ? 26 : 36),
+          child: FadeSlideIn(offset: 16, child: _TopResult(media: top)),
+        ),
+      if (withPosters(movies).isNotEmpty)
+        Shelf<Media>(
+          key: ValueKey('movies/$q'),
+          title: 'Movies',
+          load: () async => withPosters(movies),
+          itemWidth: posterW,
+          itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context) : 38),
+          itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/movies/${m.key}'),
+        ),
+      if (withPosters(shows).isNotEmpty)
+        Shelf<Media>(
+          key: ValueKey('shows/$q'),
+          title: 'TV Shows',
+          load: () async => withPosters(shows),
+          itemWidth: posterW,
+          itemHeight: posterW * 1.5 + (tv ? TvCard.textHeight(context) : 38),
+          itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/shows/${m.key}'),
+        ),
+      // what your addons found that is neither a film nor a show: anime, channels…
+      for (final (kind, list) in others)
+        if (withPosters(list).isNotEmpty)
+          Shelf<Media>(
+            key: ValueKey('$kind/$q'),
+            title: kind,
+            load: () async => withPosters(list),
+            itemWidth: posterW,
+            itemHeight: posterW * 1.5 + 38,
+            itemBuilder: (_, m, _) => _TitledPoster(media: m, heroTag: 'search/$kind/${m.key}'),
+          ),
+      if (people.isNotEmpty)
+        Shelf<Person>(
+          key: ValueKey('people/$q'),
+          title: 'People',
+          load: () async => people,
+          itemWidth: tv ? 124 : 108,
+          itemHeight: tv ? 124 * 1.5 + TvCard.textHeight(context, subtitle: true) : 150,
+          spacing: tv ? tvRowGap : 8,
+          itemBuilder: (_, p, _) => _PersonTile(person: p, onPick: widget.onPick),
+        ),
+      if (studios.isNotEmpty)
+        Shelf<Studio>(
+          key: ValueKey('studios/$q'),
+          title: 'Studios & Networks',
+          load: () async => studios,
+          itemWidth: phone ? 150 : 180,
+          itemHeight: (phone ? 150 : 180) * .56 + 40,
+          itemBuilder: (_, s, _) => StudioTile(studio: s),
+        ),
+    ]);
   }
 }
 
