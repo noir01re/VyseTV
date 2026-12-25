@@ -450,7 +450,11 @@ class ProtonLocalProxy {
         );
         await client.flush();
 
-        await _pipeBidirectional(clientReader, directReader);
+        await _pipeBidirectional(
+          clientReader,
+          directReader,
+          label: authority.formatted,
+        );
       } catch (error) {
         _log('Direct CONNECT failed for ${authority.formatted}: $error');
         if (!headersSent) {
@@ -577,7 +581,11 @@ class ProtonLocalProxy {
           );
           await client.flush();
 
-          await _pipeBidirectional(clientReader, upstreamReader);
+          await _pipeBidirectional(
+            clientReader,
+            upstreamReader,
+            label: authority.formatted,
+          );
           return;
         }
 
@@ -924,9 +932,13 @@ class ProtonLocalProxy {
 
   Future<void> _pipeBidirectional(
     _BufferedSocketReader clientReader,
-    _BufferedSocketReader remoteReader,
-  ) async {
+    _BufferedSocketReader remoteReader, {
+    String? label,
+  }) async {
     final done = Completer<void>();
+    final tunnelLabel = label ?? 'unknown';
+    var c2rBytes = 0;
+    var r2cBytes = 0;
     Timer? halfCloseTimer;
     Timer? idleTimer;
 
@@ -942,6 +954,9 @@ class ProtonLocalProxy {
       if (done.isCompleted) return;
       idleTimer?.cancel();
       idleTimer = Timer(_idleTimeout, () {
+        _log(
+          'Tunnel idle timeout ($tunnelLabel): c2r=$c2rBytes r2c=$r2cBytes',
+        );
         _safeDestroy(clientReader.socket);
         _safeDestroy(remoteReader.socket);
         finish();
@@ -966,9 +981,25 @@ class ProtonLocalProxy {
       Socket destination, {
       required bool isRemoteToClient,
     }) async {
+      final dir = isRemoteToClient ? 'r2c' : 'c2r';
       try {
-        await source.pipeTo(destination, onData: resetIdleTimer);
+        await source.pipeTo(
+          destination,
+          onData: resetIdleTimer,
+          onBytes: (count) {
+            if (isRemoteToClient) {
+              r2cBytes += count;
+            } else {
+              c2rBytes += count;
+            }
+          },
+        );
         await _safeFlush(destination);
+        if (c2rBytes > 0 || r2cBytes > 0) {
+          _log(
+            'Tunnel EOF ($tunnelLabel) dir=$dir c2r=$c2rBytes r2c=$r2cBytes',
+          );
+        }
         if (isRemoteToClient) {
           remoteDone = true;
         } else {
@@ -980,7 +1011,11 @@ class ProtonLocalProxy {
         } else {
           scheduleTeardown();
         }
-      } catch (_) {
+      } catch (error) {
+        _log(
+          'Tunnel error ($tunnelLabel) dir=$dir c2r=$c2rBytes r2c=$r2cBytes: '
+          '$error',
+        );
         finish();
       }
     }
@@ -1492,6 +1527,7 @@ class _BufferedSocketReader {
   Completer<void>? _dataWaiter;
   Socket? _pipeDestination;
   void Function()? _pipeOnData;
+  void Function(int bytes)? _pipeOnBytes;
   Completer<void>? _pipeCompleter;
 
   void _onData(Uint8List chunk) {
@@ -1501,6 +1537,7 @@ class _BufferedSocketReader {
     if (destination != null) {
       _pause();
       _pipeOnData?.call();
+      _pipeOnBytes?.call(chunk.length);
       _forwardChunk(destination, chunk);
       return;
     }
@@ -1517,6 +1554,7 @@ class _BufferedSocketReader {
       if (_pipeDestination == destination) {
         _pipeDestination = null;
         _pipeOnData = null;
+        _pipeOnBytes = null;
         _failPipe(error, stackTrace);
         _cancelSubscription();
       }
@@ -1599,10 +1637,15 @@ class _BufferedSocketReader {
 
   /// Flushes any buffered bytes to [destination] and forwards all subsequent
   /// socket chunks until the socket closes or errors.
-  Future<void> pipeTo(Socket destination, {void Function()? onData}) async {
+  Future<void> pipeTo(
+    Socket destination, {
+    void Function()? onData,
+    void Function(int bytes)? onBytes,
+  }) async {
     if (_bufferedLength > 0) {
       final leftover = _consume(_bufferedLength);
       onData?.call();
+      onBytes?.call(leftover.length);
       destination.add(leftover);
       await destination.flush();
     }
@@ -1622,6 +1665,7 @@ class _BufferedSocketReader {
     final completer = Completer<void>();
     _pipeDestination = destination;
     _pipeOnData = onData;
+    _pipeOnBytes = onBytes;
     _pipeCompleter = completer;
     _resume();
     await completer.future;
@@ -1633,6 +1677,7 @@ class _BufferedSocketReader {
     _done = true;
     _pipeDestination = null;
     _pipeOnData = null;
+    _pipeOnBytes = null;
     _completeWaiter();
     _completePipe();
     _cancelSubscription();
@@ -1715,6 +1760,7 @@ class _BufferedSocketReader {
       _pipeCompleter = null;
       _pipeDestination = null;
       _pipeOnData = null;
+      _pipeOnBytes = null;
       pipe.complete();
     }
   }
@@ -1725,6 +1771,7 @@ class _BufferedSocketReader {
       _pipeCompleter = null;
       _pipeDestination = null;
       _pipeOnData = null;
+      _pipeOnBytes = null;
       pipe.completeError(error, stackTrace);
     }
   }
